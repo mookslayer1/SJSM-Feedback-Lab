@@ -1,0 +1,43 @@
+name: Build SJAM Feedback Lab v1.0 (macOS)
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-15-intel
+    steps:
+      - name: Get the code
+        uses: actions/checkout@v4
+
+      - name: Configure
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+
+      - name: Test the engine on simulated feedback loops
+        run: |
+          cmake --build build --config Release --target EngineTest --parallel
+          ./build/EngineTest
+
+      - name: Build the app
+        run: cmake --build build --config Release --target FeedbackLab --parallel
+
+      - name: Sign and package the app
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          app="build/FeedbackLab_artefacts/Release/SJAM Feedback Lab v1.0.app"
+          if [[ ! -d "$app" ]]; then
+            echo "Expected app not found: $app"
+            find build -type d -name '*.app' -print
+            exit 1
+          fi
+          codesign --force --deep --sign - "$app"
+          ditto -c -k --keepParent "$app" "dist/SJAM-Feedback-Lab-v1.0-macOS.zip"
+
+      - name: Upload the app
+        uses: actions/upload-artifact@v4
+        with:
+          name: SJAM-Feedback-Lab-v1.0-macOS
+          path: dist/SJAM-Feedback-Lab-v1.0-macOS.zip
