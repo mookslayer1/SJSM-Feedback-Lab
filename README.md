@@ -1,1 +1,134 @@
-# SJSM-Feedback-Lab
+# SJAM Feedback Lab v1.0
+
+A Mac app for recording **real feedback events** in real rooms, labelling them, and training a small AI model to recognise feedback **earlier** than fixed rules can.
+
+It is completely separate from Freq'd Out. Nothing here changes the plugin. If the research ends up pointing somewhere new, your recordings are still usable, because the model is always retrained from the audio itself.
+
+---
+
+## What it does
+
+1. **Listen**: the PA stays muted for a few seconds while the app learns the room's normal background (fans, hum, the 820 Hz heater).
+2. **Ramp**: the app sends the mic back out to the PA and raises the gain in small steps, the way you'd ring out a system.
+3. **Catch**: when feedback starts, the app logs it, backs the gain off and holds before carrying on. A built-in rule-based detector logs events automatically, and you press **Space** whenever you hear one starting.
+4. **Review**: afterwards you go through each event and press **Y** (yes, that was feedback) or **N** (no, it wasn't).
+5. **Train**: the Train tab builds a model from all your sessions and tests it on sessions it hasn't seen.
+6. **Shadow**: load the model and it watches live runs, showing what it thinks is feedback and logging its alerts. **It never changes the sound.**
+
+---
+
+## 1. Get the app
+
+1. On GitHub, open this repo, then **Actions**, then the latest green **Build SJAM Feedback Lab** run.
+2. At the bottom, under **Artifacts**, download **SJAM-Feedback-Lab-v1.0-macOS**.
+3. Unzip it. You may need to unzip twice. Drag **SJAM Feedback Lab v1.0.app** into **Applications**.
+4. The first time, **right-click the app and choose Open**, then **Open** again. The app isn't signed with an Apple developer certificate, so macOS asks once.
+5. When it asks to use the microphone, click **Allow**. If you clicked Don't Allow, go to System Settings, then Privacy & Security, then Microphone, and switch it on.
+
+## 2. Connect the QU16
+
+1. Connect the QU16's USB port to the MacBook. The desk appears as an audio interface on the Mac.
+2. **On the desk:**
+   - Put a spare channel's **source on the USB return** that the app will play out of, and route that channel to LR. Check the Qu-16 manual for the exact USB source and return settings on your firmware.
+   - **Mute the test mic's own channel to LR.** Keep its preamp and its USB send, but only the app's return should reach the PA. Otherwise there are two loops at once.
+   - Start with the return channel's fader and the PA at a level you'd be comfortable hearing a howl at.
+3. **In the app, Setup tab:**
+   - Device type **CoreAudio**, device **Qu-16** (or whatever name it shows), for both input and output.
+   - Under the active input channels, tick the mic's channel. Under the outputs, tick the USB return you patched.
+   - **Mic channel**: choose the mic. **Send the loop to**: choose the return, or leave "All active outputs".
+   - **Buffer size**: as small as plays without clicks (64 or 128).
+
+> The loop through the Mac adds a few milliseconds of delay compared with the desk alone, so the exact frequencies that feed back can differ slightly from a desk-only ring-out. It is still real feedback, in the real room, through the real speakers.
+
+## 3. Record a session
+
+1. Fill in **Venue**, **Microphone** and any **Notes** on the Setup tab. These are saved with the recording.
+2. Go to **Run** and press **Listen + Run**. Read the checklist and press **Run**.
+3. **Keep the room quiet** for the Listen step (10 s by default). The PA stays muted during it.
+4. The gain starts rising. Watch the spectrum: dots are the peaks being tracked, and vertical lines are logged events.
+5. **Press Space the moment you hear feedback starting.** The app backs off immediately.
+6. The run ends on its own when it reaches the event limit, the maximum gain or the maximum time. You can also press **Stop**.
+
+| Key | What it does |
+|---|---|
+| **Space** | "I can hear it starting" (logs an event and backs off) |
+| **Esc** | **PANIC**: instant silence, run stopped |
+| **Y** / **N** | Confirm or reject the selected event, then move to the next one |
+
+### Safety built in
+
+- **Maximum gain**: a hard cap the ramp can never exceed (default +6 dB).
+- **Back-off**: every event drops the gain by 6 dB and holds for 3 s.
+- **Howl guard**: if the output stays above the ceiling (default -10 dBFS) for 30 ms, the gain drops immediately, even if nothing else spotted the feedback.
+- **Clip**: the output is hard-limited at about -1 dBFS.
+- **Panic**: Esc or the red button gives silence on the next audio block.
+- **Notch each captured frequency** (on by default): once a frequency has fed back, a notch goes on it so the *next* problem frequency can show itself. Without this, the same frequency would keep coming back.
+
+## 4. Review the events
+
+After a run, the list shows every event:
+
+- **auto**: the built-in rule-based detector flagged it.
+- **tap**: you pressed Space. The frequency shown is the app's best guess at what was rising.
+- **howl**: the howl guard tripped.
+
+Click an event and press **Y** if it really was feedback at that pitch, or **N** if it wasn't (a singer holding a note, the heater, someone whistling). **Rejected events are valuable.** They teach the model what *isn't* feedback. Pending events are left out of training until you decide.
+
+To label an older session, use **Review a past session...** and pick its folder.
+
+## 5. Train
+
+1. Go to the **Train** tab and press **Train model**.
+2. The app re-analyses every session's audio, trains, and tests the model on your **newest session(s) with feedback**, which it does not see while learning. You need **at least two sessions with confirmed feedback** for that test.
+3. Read the report. For each threshold it shows:
+   - how many feedback events the model caught
+   - how much **earlier** than the logged event it warned
+   - how many **false alarms** per minute. Some of these may be real near-feedback you didn't mark.
+4. The model is saved in `Models/` and also as `latest.sjm`, which loads automatically the next time the app opens.
+
+## 6. Shadow mode
+
+With a model loaded, tracked peaks turn from green to red as the model gets more confident that they are feedback. Big red dots are above the threshold. Every alert during a run goes into that session's `model_alerts.csv`, so you can compare the model's timing with your own taps and the automatic flags.
+
+The model only watches. It never changes the sound.
+
+---
+
+## Where everything is kept
+
+```
+~/Music/SJAM Feedback Lab/
+  Sessions/2026-11-28_14-30-05/
+    audio.wav           the mic, 24-bit mono (the permanent record)
+    events.csv          every event with your confirm/reject decision
+    session.txt         settings, venue, mic, notes, why the run ended
+    model_alerts.csv    what the model flagged (shadow mode)
+  Models/
+    model_<date>.sjm    trained models
+    model_<date>_report.txt
+    latest.sjm
+```
+
+These are all plain files. `events.csv` opens in Numbers or Excel.
+
+## How the model works (short version)
+
+Every ~21 ms the app finds the peaks in the spectrum and measures 11 things about each one:
+
+- how fast it is growing (over 0.25 s and over 1 s)
+- how smooth that growth is
+- how steady its pitch is
+- whether it has harmonics, as voices and instruments do and feedback doesn't
+- how far it stands above the room's normal background
+- how it stands out from its neighbours and from the whole spectrum
+- its level, pitch and age
+
+A small neural network (11 inputs, 16 hidden units, 1 output) learns which combinations mean "this is about to feed back". An alert needs 3 frames in a row, about 64 ms, so brief blips don't trigger it.
+
+The model is small on purpose. It trains in seconds on a laptop and runs easily in real time, so it could be dropped into a plugin later if you decide to.
+
+## Status
+
+- **v1.0** has not yet been used on a real PA.
+- The engine (analysis, detector, ramp and safety, training, testing) is checked on every build against simulated mic-to-PA-to-room feedback loops. These include talking, held sung notes and a steady fan tone. See `tests/sim_test.cpp`.
+- Version naming follows the Freq'd Out rule: a small change adds 0.1, a substantial change or something new goes up a whole number.

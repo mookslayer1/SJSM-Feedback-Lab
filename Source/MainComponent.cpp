@@ -1,0 +1,560 @@
+#include "MainComponent.h"
+
+using namespace sjam;
+
+namespace
+{
+const juce::Colour kBg (0xff1b1d21), kPanel (0xff24272c), kText (0xffe6e6e6), kDim (0xff9aa0a8),
+                   kAccent (0xff4fb3ff), kGood (0xff3ec46d), kWarn (0xffe0b341), kBad (0xffe04848);
+
+void noFocus (juce::Component& c) { c.setWantsKeyboardFocus (false); c.setMouseClickGrabsKeyboardFocus (false); }
+
+class TrainThread : public juce::Thread
+{
+public:
+    TrainThread (juce::Component::SafePointer<juce::Component> ownerIn,
+                 std::function<void (const juce::String&)> logIn, std::function<void()> doneIn)
+        : juce::Thread ("Feedback Lab training"), owner (ownerIn), logFn (std::move (logIn)), done (std::move (doneIn)) {}
+
+    void run() override
+    {
+        auto logFn2 = logFn;
+        auto ownerCopy = owner;
+        runTraining (Engine::sessionsFolder(), Engine::modelsFolder(),
+                     [ownerCopy, logFn2] (const juce::String& s) {
+                         juce::MessageManager::callAsync ([ownerCopy, logFn2, s] { if (ownerCopy != nullptr) logFn2 (s); });
+                     },
+                     [this] { return threadShouldExit(); });
+        auto doneCopy = done;
+        juce::MessageManager::callAsync ([ownerCopy, doneCopy] { if (ownerCopy != nullptr) doneCopy(); });
+    }
+
+private:
+    juce::Component::SafePointer<juce::Component> owner;
+    std::function<void (const juce::String&)> logFn;
+    std::function<void()> done;
+};
+} // namespace
+
+// ---------------------------------------------------------------------------
+LabelledSlider::LabelledSlider (const juce::String& name, double lo, double hi, double step, double def, const juce::String& suffix)
+{
+    label.setText (name, juce::dontSendNotification);
+    label.setColour (juce::Label::textColourId, kDim);
+    slider.setRange (lo, hi, step);
+    slider.setValue (def, juce::dontSendNotification);
+    slider.setTextValueSuffix (suffix);
+    slider.setSliderStyle (juce::Slider::LinearHorizontal);
+    slider.setTextBoxStyle (juce::Slider::TextBoxRight, false, 80, 22);
+    noFocus (slider);
+    addAndMakeVisible (label);
+    addAndMakeVisible (slider);
+}
+
+void LabelledSlider::resized()
+{
+    auto r = getLocalBounds();
+    label.setBounds (r.removeFromLeft (juce::jmin (210, r.getWidth() / 2)));
+    slider.setBounds (r);
+}
+
+// ---------------------------------------------------------------------------
+float SpectrumView::xFor (float hz) const
+{
+    const float lo = std::log (Engine::kSpecLoHz), hi = std::log (Engine::kSpecHiHz);
+    return (std::log (juce::jlimit (Engine::kSpecLoHz, Engine::kSpecHiHz, hz)) - lo) / (hi - lo) * (float) getWidth();
+}
+
+float SpectrumView::yFor (float db) const
+{
+    const float top = 0.0f, bottom = -120.0f;
+    return (top - juce::jlimit (bottom, top, db)) / (top - bottom) * (float) getHeight();
+}
+
+void SpectrumView::paint (juce::Graphics& g)
+{
+    g.fillAll (juce::Colour (0xff111316));
+    g.setFont (juce::Font (juce::FontOptions (11.0f)));
+    for (float f : { 50.0f, 100.0f, 200.0f, 500.0f, 1000.0f, 2000.0f, 5000.0f, 10000.0f })
+    {
+        float x = xFor (f);
+        g.setColour (juce::Colour (0xff2a2e34));
+        g.drawVerticalLine ((int) x, 0.0f, (float) getHeight());
+        g.setColour (kDim);
+        g.drawText (f >= 1000 ? juce::String (f / 1000, 0) + "k" : juce::String (f, 0), (int) x + 3, getHeight() - 16, 40, 14, juce::Justification::left);
+    }
+    for (float d : { -20.0f, -40.0f, -60.0f, -80.0f, -100.0f })
+    {
+        float y = yFor (d);
+        g.setColour (juce::Colour (0xff2a2e34));
+        g.drawHorizontalLine ((int) y, 0.0f, (float) getWidth());
+        g.setColour (kDim);
+        g.drawText (juce::String (d, 0) + " dB", 4, (int) y - 14, 60, 14, juce::Justification::left);
+    }
+
+    // events of this session: vertical markers
+    for (auto& e : events)
+    {
+        juce::Colour c = e.status == "confirmed" ? kBad : e.status == "rejected" ? kDim : kWarn;
+        g.setColour (c.withAlpha (0.55f));
+        g.drawVerticalLine ((int) xFor (e.freqHz), 0.0f, (float) getHeight());
+    }
+
+    // spectrum curve
+    if (! snap.spectrum.empty())
+    {
+        juce::Path p;
+        const int n = (int) snap.spectrum.size();
+        for (int i = 0; i < n; ++i)
+        {
+            float x = (float) i / (float) (n - 1) * (float) getWidth();
+            float y = yFor (snap.spectrum[(size_t) i]);
+            if (i == 0) p.startNewSubPath (x, y); else p.lineTo (x, y);
+        }
+        g.setColour (kAccent);
+        g.strokePath (p, juce::PathStrokeType (1.4f));
+    }
+
+    // tracked peaks, coloured by the model's feedback probability
+    for (auto& t : snap.tracks)
+    {
+        float x = xFor (t.freq), y = yFor (t.levelDb);
+        juce::Colour c = showModel ? kGood.interpolatedWith (kBad, juce::jlimit (0.0f, 1.0f, t.prob)) : juce::Colours::white;
+        float r = (showModel && t.prob >= thr) ? 6.0f : 3.0f;
+        g.setColour (c);
+        g.fillEllipse (x - r, y - r, 2 * r, 2 * r);
+    }
+
+    g.setColour (kDim);
+    g.drawRect (getLocalBounds());
+}
+
+// ---------------------------------------------------------------------------
+void EventListModel::paintListBoxItem (int row, juce::Graphics& g, int w, int h, bool selected)
+{
+    if (row < 0 || row >= (int) events.size()) return;
+    auto& e = events[(size_t) row];
+    g.fillAll (selected ? juce::Colour (0xff35506b) : (row % 2 ? kPanel : kBg));
+    juce::Colour sc = e.status == "confirmed" ? kBad : e.status == "rejected" ? kDim : kWarn;
+    g.setFont (juce::Font (juce::FontOptions (14.0f)));
+    g.setColour (kText);
+    const int col = w / 6;
+    g.drawText (juce::String (e.t, 2) + " s", 8, 0, col, h, juce::Justification::centredLeft);
+    g.drawText (juce::String (e.freqHz, 0) + " Hz", 8 + col, 0, col, h, juce::Justification::centredLeft);
+    g.drawText (juce::String (e.source), 8 + 2 * col, 0, col, h, juce::Justification::centredLeft);
+    g.drawText ("gain " + juce::String (e.gainDb, 1) + " dB", 8 + 3 * col, 0, col + 20, h, juce::Justification::centredLeft);
+    g.setColour (sc);
+    g.drawText (juce::String (e.status).toUpperCase(), 8 + 5 * col, 0, col - 8, h, juce::Justification::centredLeft);
+}
+
+// ---------------------------------------------------------------------------
+MainComponent::MainComponent()
+{
+    juce::PropertiesFile::Options opts;
+    opts.applicationName = "SJAM Feedback Lab";
+    opts.filenameSuffix = ".settings";
+    opts.folderName = "SJAM Feedback Lab";
+    opts.osxLibrarySubFolder = "Application Support";
+    props.setStorageParameters (opts);
+
+    auto saved = props.getUserSettings()->getXmlValue ("audioDevice");
+    engine.deviceManager.initialise (2, 2, saved.get(), true);
+    engine.deviceManager.addAudioCallback (&engine);
+    engine.deviceManager.addChangeListener (this);
+
+    setWantsKeyboardFocus (true);
+
+    // ---- Setup page
+    deviceSelector = std::make_unique<juce::AudioDeviceSelectorComponent> (engine.deviceManager, 1, 64, 1, 64, false, false, false, false);
+    setupPage.addAndMakeVisible (*deviceSelector);
+    for (auto* c : { (juce::Component*) &micLabel, (juce::Component*) &outLabel, (juce::Component*) &micCombo, (juce::Component*) &outCombo,
+                     (juce::Component*) &startGain, (juce::Component*) &maxGain, (juce::Component*) &stepDb, (juce::Component*) &stepSec,
+                     (juce::Component*) &backoff, (juce::Component*) &ceiling, (juce::Component*) &listenSecs, (juce::Component*) &maxMinutes,
+                     (juce::Component*) &maxEvents, (juce::Component*) &notchToggle, (juce::Component*) &venueLabel, (juce::Component*) &micNameLabel,
+                     (juce::Component*) &notesLabel, (juce::Component*) &venueEdit, (juce::Component*) &micNameEdit, (juce::Component*) &notesEdit })
+        setupPage.addAndMakeVisible (*c);
+    noFocus (micCombo); noFocus (outCombo); noFocus (notchToggle);
+    notchToggle.setToggleState (true, juce::dontSendNotification);
+    notesEdit.setMultiLine (true);
+    venueEdit.setTextToShowWhenEmpty ("e.g. Durham Cathedral, nave", kDim);
+    micNameEdit.setTextToShowWhenEmpty ("e.g. SM58, lectern gooseneck", kDim);
+    notesEdit.setTextToShowWhenEmpty ("Speaker positions, desk EQ, anything unusual", kDim);
+    micCombo.onChange = [this] { engine.micChannel.store (micCombo.getSelectedId() - 1); saveSettings(); };
+    outCombo.onChange = [this] { engine.outChannel.store (outCombo.getSelectedId() <= 1 ? -1 : outCombo.getSelectedId() - 2); saveSettings(); };
+
+    // ---- Run page
+    for (auto* c : { (juce::Component*) &startButton, (juce::Component*) &stopButton, (juce::Component*) &panicButton, (juce::Component*) &markButton,
+                     (juce::Component*) &stateLabel, (juce::Component*) &detailLabel, (juce::Component*) &messageLabel, (juce::Component*) &helpLabel,
+                     (juce::Component*) &spectrum, (juce::Component*) &eventList, (juce::Component*) &confirmButton, (juce::Component*) &rejectButton,
+                     (juce::Component*) &reviewButton, (juce::Component*) &loadModelButton, (juce::Component*) &threshold, (juce::Component*) &modelLabel })
+        runPage.addAndMakeVisible (*c);
+    for (auto* b : { &startButton, &stopButton, &panicButton, &markButton, &confirmButton, &rejectButton, &reviewButton, &loadModelButton })
+        noFocus (*b);
+    startButton.setColour (juce::TextButton::buttonColourId, juce::Colour (0xff2d6a3e));
+    panicButton.setColour (juce::TextButton::buttonColourId, juce::Colour (0xff8a1f1f));
+    markButton.setColour (juce::TextButton::buttonColourId, juce::Colour (0xff6a5a1f));
+    stateLabel.setFont (juce::Font (juce::FontOptions (20.0f, juce::Font::bold)));
+    stateLabel.setColour (juce::Label::textColourId, kText);
+    detailLabel.setColour (juce::Label::textColourId, kText);
+    messageLabel.setColour (juce::Label::textColourId, kDim);
+    modelLabel.setColour (juce::Label::textColourId, kDim);
+    helpLabel.setColour (juce::Label::textColourId, kDim);
+    helpLabel.setText ("Space = I can hear it starting   Esc = PANIC   Y / N = confirm / reject the selected event", juce::dontSendNotification);
+    eventList.setRowHeight (24);
+    eventList.setColour (juce::ListBox::backgroundColourId, kBg);
+    modelLabel.setText ("No model loaded. Train one on the Train tab, then load it here to watch it in shadow mode.", juce::dontSendNotification);
+
+    startButton.onClick = [this] { askThenStart(); };
+    stopButton.onClick = [this] { engine.stopRun(); };
+    panicButton.onClick = [this] { engine.panicNow(); };
+    markButton.onClick = [this] { engine.tap(); };
+    confirmButton.onClick = [this] { markSelected ("confirmed"); };
+    rejectButton.onClick = [this] { markSelected ("rejected"); };
+    threshold.slider.onValueChange = [this] { engine.setModelThreshold ((float) threshold.slider.getValue()); };
+    engine.setModelThreshold ((float) threshold.slider.getValue());
+
+    reviewButton.onClick = [this] {
+        chooser = std::make_unique<juce::FileChooser> ("Pick a session folder to review", Engine::sessionsFolder());
+        chooser->launchAsync (juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectDirectories,
+                              [this] (const juce::FileChooser& fc) {
+                                  auto dir = fc.getResult();
+                                  if (dir == juce::File()) return;
+                                  juce::String err;
+                                  if (! engine.openSessionForReview (dir, err)) messageLabel.setText (err, juce::dontSendNotification);
+                              });
+    };
+    loadModelButton.onClick = [this] {
+        chooser = std::make_unique<juce::FileChooser> ("Load a trained model", Engine::modelsFolder(), "*.sjm");
+        chooser->launchAsync (juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles,
+                              [this] (const juce::FileChooser& fc) {
+                                  auto f = fc.getResult();
+                                  if (! f.existsAsFile()) return;
+                                  juce::String err;
+                                  if (engine.loadModel (f, err)) modelLabel.setText ("Model: " + f.getFileName() + " (shadow mode - it watches and logs, it never changes the sound)", juce::dontSendNotification);
+                                  else modelLabel.setText ("Could not load model: " + err, juce::dontSendNotification);
+                              });
+    };
+
+    // ---- Train page
+    for (auto* c : { (juce::Component*) &refreshButton, (juce::Component*) &trainButton, (juce::Component*) &showFolderButton,
+                     (juce::Component*) &sessionsText, (juce::Component*) &logText })
+        trainPage.addAndMakeVisible (*c);
+    for (auto* b : { &refreshButton, &trainButton, &showFolderButton }) noFocus (*b);
+    for (auto* t : { &sessionsText, &logText })
+    {
+        t->setMultiLine (true);
+        t->setReadOnly (true);
+        t->setScrollbarsShown (true);
+        t->setFont (juce::Font (juce::FontOptions (juce::Font::getDefaultMonospacedFontName(), 13.0f, juce::Font::plain)));
+    }
+    trainButton.setColour (juce::TextButton::buttonColourId, juce::Colour (0xff2d6a3e));
+    refreshButton.onClick = [this] { refreshSessionsText(); };
+    showFolderButton.onClick = [] { Engine::sessionsFolder().createDirectory(); Engine::sessionsFolder().startAsProcess(); };
+    trainButton.onClick = [this] { startTraining(); };
+
+    tabs.addTab ("Setup", kBg, &setupPage, false);
+    tabs.addTab ("Run", kBg, &runPage, false);
+    tabs.addTab ("Train", kBg, &trainPage, false);
+    addAndMakeVisible (tabs);
+
+    loadSettings();
+    refreshChannelLists();
+    refreshSessionsText();
+
+    setSize (1180, 820);
+    startTimerHz (30);
+}
+
+MainComponent::~MainComponent()
+{
+    stopTimer();
+    if (trainThread != nullptr) trainThread->stopThread (5000);
+    saveSettings();
+    engine.deviceManager.removeChangeListener (this);
+    engine.deviceManager.removeAudioCallback (&engine);
+}
+
+void MainComponent::paint (juce::Graphics& g) { g.fillAll (kBg); }
+
+void MainComponent::resized()
+{
+    tabs.setBounds (getLocalBounds());
+
+    // Setup
+    {
+        auto r = setupPage.getLocalBounds().reduced (12);
+        auto left = r.removeFromLeft (r.getWidth() / 2).reduced (4);
+        auto right = r.reduced (4);
+        deviceSelector->setBounds (left.removeFromTop (juce::jmin (420, left.getHeight() - 120)));
+        left.removeFromTop (8);
+        micLabel.setBounds (left.removeFromTop (22));
+        micCombo.setBounds (left.removeFromTop (26));
+        left.removeFromTop (6);
+        outLabel.setBounds (left.removeFromTop (22));
+        outCombo.setBounds (left.removeFromTop (26));
+
+        for (auto* s : { &startGain, &maxGain, &stepDb, &stepSec, &backoff, &ceiling, &listenSecs, &maxMinutes, &maxEvents })
+        {
+            s->setBounds (right.removeFromTop (30));
+            right.removeFromTop (4);
+        }
+        notchToggle.setBounds (right.removeFromTop (28));
+        right.removeFromTop (10);
+        venueLabel.setBounds (right.removeFromTop (20)); venueEdit.setBounds (right.removeFromTop (26)); right.removeFromTop (6);
+        micNameLabel.setBounds (right.removeFromTop (20)); micNameEdit.setBounds (right.removeFromTop (26)); right.removeFromTop (6);
+        notesLabel.setBounds (right.removeFromTop (20)); notesEdit.setBounds (right.removeFromTop (juce::jmax (60, right.getHeight())));
+    }
+
+    // Run
+    {
+        auto r = runPage.getLocalBounds().reduced (12);
+        auto top = r.removeFromTop (44);
+        startButton.setBounds (top.removeFromLeft (150).reduced (2));
+        stopButton.setBounds (top.removeFromLeft (100).reduced (2));
+        markButton.setBounds (top.removeFromLeft (200).reduced (2));
+        panicButton.setBounds (top.removeFromRight (180).reduced (2));
+        stateLabel.setBounds (top.reduced (8, 0));
+        detailLabel.setBounds (r.removeFromTop (24));
+        messageLabel.setBounds (r.removeFromTop (22));
+        helpLabel.setBounds (r.removeFromTop (20));
+        r.removeFromTop (4);
+        auto modelRow = r.removeFromBottom (30);
+        loadModelButton.setBounds (modelRow.removeFromLeft (140).reduced (2));
+        threshold.setBounds (modelRow.removeFromLeft (420).reduced (4, 2));
+        modelLabel.setBounds (modelRow.reduced (6, 0));
+        r.removeFromBottom (6);
+        auto bottom = r.removeFromBottom (juce::jmax (180, r.getHeight() * 38 / 100));
+        spectrum.setBounds (r.reduced (0, 4));
+        auto btns = bottom.removeFromRight (220);
+        confirmButton.setBounds (btns.removeFromTop (40).reduced (4));
+        rejectButton.setBounds (btns.removeFromTop (40).reduced (4));
+        reviewButton.setBounds (btns.removeFromTop (40).reduced (4));
+        eventList.setBounds (bottom);
+    }
+
+    // Train
+    {
+        auto r = trainPage.getLocalBounds().reduced (12);
+        auto row = r.removeFromTop (40);
+        trainButton.setBounds (row.removeFromLeft (160).reduced (2));
+        refreshButton.setBounds (row.removeFromLeft (100).reduced (2));
+        showFolderButton.setBounds (row.removeFromLeft (200).reduced (2));
+        r.removeFromTop (6);
+        sessionsText.setBounds (r.removeFromTop (r.getHeight() / 3));
+        r.removeFromTop (6);
+        logText.setBounds (r);
+    }
+}
+
+bool MainComponent::keyPressed (const juce::KeyPress& key)
+{
+    if (key == juce::KeyPress::escapeKey) { engine.panicNow(); return true; }
+    if (key == juce::KeyPress::spaceKey) { engine.tap(); return true; }
+    const auto c = juce::CharacterFunctions::toLowerCase (key.getTextCharacter());
+    if (c == 'y') { markSelected ("confirmed"); return true; }
+    if (c == 'n') { markSelected ("rejected"); return true; }
+    return false;
+}
+
+void MainComponent::markSelected (const juce::String& status)
+{
+    const int row = eventList.getSelectedRow();
+    if (row < 0) return;
+    engine.setEventStatus (row, status);
+    if (row + 1 < listModel.getNumRows()) eventList.selectRow (row + 1); // move on to the next one
+}
+
+void MainComponent::askThenStart()
+{
+    if (engine.isRunning()) return;
+    if (engine.deviceManager.getCurrentAudioDevice() == nullptr)
+    {
+        messageLabel.setText ("Choose your audio interface on the Setup tab first.", juce::dontSendNotification);
+        tabs.setCurrentTabIndex (0);
+        return;
+    }
+    auto opts = juce::MessageBoxOptions()
+                    .withIconType (juce::MessageBoxIconType::WarningIcon)
+                    .withTitle ("Before the app takes control of the loop")
+                    .withMessage ("The app will feed the mic back to the PA and turn it up until it feeds back.\n\n"
+                                  "- PA fader / amp at a level you'd be happy to hear a howl at\n"
+                                  "- The mic's own channel muted to LR on the desk (only the app's return goes to the PA)\n"
+                                  "- Hearing protection for anyone in the room\n"
+                                  "- Esc or the red PANIC button mutes instantly\n\n"
+                                  "First " + juce::String ((int) listenSecs.slider.getValue()) + " s: keep the room quiet while it listens.")
+                    .withButton ("Run")
+                    .withButton ("Cancel");
+    juce::Component::SafePointer<MainComponent> sp (this);
+    juce::AlertWindow::showAsync (opts, [sp] (int result) {
+        if (sp == nullptr || result != 1) return;
+        Engine::RunSettings s;
+        s.startDb = (float) sp->startGain.slider.getValue();
+        s.maxDb = (float) sp->maxGain.slider.getValue();
+        s.stepDb = (float) sp->stepDb.slider.getValue();
+        s.stepIntervalSec = sp->stepSec.slider.getValue();
+        s.backoffDb = (float) sp->backoff.slider.getValue();
+        s.ceilingDb = (float) sp->ceiling.slider.getValue();
+        s.listenSec = sp->listenSecs.slider.getValue();
+        s.maxRunMinutes = sp->maxMinutes.slider.getValue();
+        s.maxEvents = (int) sp->maxEvents.slider.getValue();
+        s.notchCaptured = sp->notchToggle.getToggleState();
+        s.venue = sp->venueEdit.getText();
+        s.mic = sp->micNameEdit.getText();
+        s.notes = sp->notesEdit.getText();
+        if (auto* dev = sp->engine.deviceManager.getCurrentAudioDevice()) s.deviceName = dev->getName();
+        s.micName = sp->micCombo.getText();
+        sp->saveSettings();
+        sp->engine.startRun (s);
+        sp->grabKeyboardFocus();
+    });
+}
+
+void MainComponent::timerCallback()
+{
+    auto s = engine.getSnapshot();
+    const int ver = engine.getEventsVersion();
+    if (ver != lastEventsVersion)
+    {
+        lastEventsVersion = ver;
+        const int sel = eventList.getSelectedRow();
+        listModel.events = engine.getEvents();
+        eventList.updateContent();
+        eventList.repaint();
+        if (sel >= 0 && sel < listModel.getNumRows()) eventList.selectRow (sel);
+    }
+
+    stateLabel.setText (s.stateText, juce::dontSendNotification);
+    juce::String d;
+    if (s.running)
+        d << "Gain " << juce::String (s.gainDb <= -119 ? -120.0f : s.gainDb, 1) << " dB    "
+          << "Time " << juce::String (s.elapsed, 0) << " s    ";
+    d << "Events " << s.events << "    Mic " << juce::String (s.inPeakDb, 1) << " dBFS    To PA " << juce::String (s.outPeakDb, 1) << " dBFS";
+    if (s.modelLoaded) d << "    Model: highest " << juce::String (s.bestProb, 2) << " at " << juce::String (s.bestProbHz, 0) << " Hz";
+    detailLabel.setText (d, juce::dontSendNotification);
+    messageLabel.setText (s.lastMessage, juce::dontSendNotification);
+
+    startButton.setEnabled (! s.running);
+    stopButton.setEnabled (s.running);
+    markButton.setEnabled (s.running);
+    reviewButton.setEnabled (! s.running);
+    trainButton.setEnabled (trainThread == nullptr || ! trainThread->isThreadRunning());
+
+    spectrum.setData (s, listModel.events, (float) threshold.slider.getValue(), s.modelLoaded);
+
+}
+
+void MainComponent::changeListenerCallback (juce::ChangeBroadcaster*)
+{
+    refreshChannelLists();
+    saveSettings();
+}
+
+void MainComponent::refreshChannelLists()
+{
+    const int prevMic = micCombo.getSelectedId() > 0 ? micCombo.getSelectedId() : props.getUserSettings()->getIntValue ("micId", 1);
+    const int prevOut = outCombo.getSelectedId() > 0 ? outCombo.getSelectedId() : props.getUserSettings()->getIntValue ("outId", 1);
+    micCombo.clear (juce::dontSendNotification);
+    outCombo.clear (juce::dontSendNotification);
+    outCombo.addItem ("All active outputs", 1);
+
+    if (auto* dev = engine.deviceManager.getCurrentAudioDevice())
+    {
+        auto inNames = dev->getInputChannelNames();
+        auto inActive = dev->getActiveInputChannels();
+        int pos = 0;
+        for (int i = 0; i < inNames.size(); ++i)
+            if (inActive[i]) { micCombo.addItem (juce::String (i + 1) + ": " + inNames[i], pos + 1); ++pos; }
+
+        auto outNames = dev->getOutputChannelNames();
+        auto outActive = dev->getActiveOutputChannels();
+        pos = 0;
+        for (int i = 0; i < outNames.size(); ++i)
+            if (outActive[i]) { outCombo.addItem ("Only " + juce::String (i + 1) + ": " + outNames[i], pos + 2); ++pos; }
+    }
+
+    if (micCombo.getNumItems() > 0)
+        micCombo.setSelectedId (micCombo.indexOfItemId (prevMic) >= 0 ? prevMic : 1, juce::dontSendNotification);
+    outCombo.setSelectedId (outCombo.indexOfItemId (prevOut) >= 0 ? prevOut : 1, juce::dontSendNotification);
+    engine.micChannel.store (micCombo.getSelectedId() > 0 ? micCombo.getSelectedId() - 1 : 0);
+    engine.outChannel.store (outCombo.getSelectedId() <= 1 ? -1 : outCombo.getSelectedId() - 2);
+}
+
+void MainComponent::saveSettings()
+{
+    auto* p = props.getUserSettings();
+    if (auto xml = engine.deviceManager.createStateXml()) p->setValue ("audioDevice", xml.get());
+    if (micCombo.getSelectedId() > 0) p->setValue ("micId", micCombo.getSelectedId());
+    if (outCombo.getSelectedId() > 0) p->setValue ("outId", outCombo.getSelectedId());
+    p->setValue ("startGain", startGain.slider.getValue());
+    p->setValue ("maxGain", maxGain.slider.getValue());
+    p->setValue ("stepDb", stepDb.slider.getValue());
+    p->setValue ("stepSec", stepSec.slider.getValue());
+    p->setValue ("backoff", backoff.slider.getValue());
+    p->setValue ("ceiling", ceiling.slider.getValue());
+    p->setValue ("listenSecs", listenSecs.slider.getValue());
+    p->setValue ("maxMinutes", maxMinutes.slider.getValue());
+    p->setValue ("maxEvents", maxEvents.slider.getValue());
+    p->setValue ("notch", notchToggle.getToggleState());
+    p->setValue ("venue", venueEdit.getText());
+    p->setValue ("micName", micNameEdit.getText());
+    p->setValue ("threshold", threshold.slider.getValue());
+    p->saveIfNeeded();
+}
+
+void MainComponent::loadSettings()
+{
+    auto* p = props.getUserSettings();
+    auto load = [p] (LabelledSlider& s, const char* key) {
+        if (p->containsKey (key)) s.slider.setValue (p->getDoubleValue (key), juce::dontSendNotification); };
+    load (startGain, "startGain"); load (maxGain, "maxGain"); load (stepDb, "stepDb"); load (stepSec, "stepSec");
+    load (backoff, "backoff"); load (ceiling, "ceiling"); load (listenSecs, "listenSecs"); load (maxMinutes, "maxMinutes");
+    load (maxEvents, "maxEvents"); load (threshold, "threshold");
+    if (p->containsKey ("notch")) notchToggle.setToggleState (p->getBoolValue ("notch"), juce::dontSendNotification);
+    venueEdit.setText (p->getValue ("venue"), false);
+    micNameEdit.setText (p->getValue ("micName"), false);
+    engine.setModelThreshold ((float) threshold.slider.getValue());
+
+    auto latest = Engine::modelsFolder().getChildFile ("latest.sjm");
+    juce::String err;
+    if (latest.existsAsFile() && engine.loadModel (latest, err))
+        modelLabel.setText ("Model: latest.sjm (shadow mode - it watches and logs, it never changes the sound)", juce::dontSendNotification);
+}
+
+void MainComponent::refreshSessionsText()
+{
+    juce::String t;
+    auto list = scanSessions (Engine::sessionsFolder());
+    t << "Sessions in " << Engine::sessionsFolder().getFullPathName() << "\n\n";
+    if (list.empty()) t << "  (none yet - record one on the Run tab)\n";
+    int conf = 0, pend = 0;
+    for (auto& s : list)
+    {
+        t << "  " << s.dir.getFileName() << "   " << juce::String (s.durationSec / 60.0, 1) << " min   "
+          << s.confirmed << " confirmed, " << s.rejected << " rejected";
+        if (s.note.isNotEmpty()) t << "   - " << s.note;
+        t << "\n";
+        conf += s.confirmed; pend += s.pending;
+    }
+    t << "\nTotal confirmed feedback events: " << conf;
+    if (pend > 0) t << "   (" << pend << " still pending review)";
+    t << "\n";
+    sessionsText.setText (t, false);
+}
+
+void MainComponent::appendLog (const juce::String& text)
+{
+    logText.moveCaretToEnd();
+    logText.insertTextAtCaret (text);
+}
+
+void MainComponent::startTraining()
+{
+    if (trainThread != nullptr && trainThread->isThreadRunning()) return;
+    if (engine.isRunning()) { logText.setText ("Stop the run before training.\n", false); return; }
+    logText.setText ("", false);
+    juce::Component::SafePointer<juce::Component> sp (this);
+    trainThread = std::make_unique<TrainThread> (sp,
+        [this] (const juce::String& s) { appendLog (s); },
+        [this] { refreshSessionsText(); appendLog ("\nDone.\n"); });
+    trainThread->startThread();
+}
