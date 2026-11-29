@@ -9,6 +9,7 @@
 #include <juce_audio_utils/juce_audio_utils.h>
 #include "core/Model.h"
 #include <mutex>
+#include <deque>
 
 class Engine : public juce::AudioIODeviceCallback,
                private juce::Thread
@@ -17,8 +18,7 @@ public:
     struct RunSettings
     {
         float startDb = -30.0f, maxDb = 18.0f, stepDb = 0.5f, fastStepDb = 1.0f, backoffDb = 6.0f, ceilingDb = -10.0f;
-        double stepIntervalSec = 1.5, fastIntervalSec = 0.5, listenSec = 10.0, holdSec = 3.0, maxRunMinutes = 10.0;
-        int maxEvents = 30;
+        double stepIntervalSec = 1.5, fastIntervalSec = 0.5, listenSec = 10.0, holdSec = 3.0, maxRunMinutes = 30.0;
         bool notchCaptured = true;
         juce::String venue, mic, notes, deviceName, micName;
     };
@@ -38,6 +38,7 @@ public:
         bool running = false, modelLoaded = false;
         float bestProb = 0, bestProbHz = 0;
         juce::String lastMessage;
+        juce::String warning;          // v3.0: routing / level / clipping problems, shown in red
     };
 
     static constexpr int kSpecPoints = 400;
@@ -57,6 +58,8 @@ public:
     void panicNow();
     void tap();
     void nudge (int dB) { if (running.load()) nudgeRequests.fetch_add (dB); }
+    void clickEvent (float hz);          // a click on the RTA: "feedback, right there"
+    void confirmAllPending();
     bool isRunning() const { return running.load(); }
 
     Snapshot getSnapshot();
@@ -98,6 +101,7 @@ private:
     std::vector<float> monoIn, monoOut;
     std::atomic<double> sampleRate { 48000.0 };
     std::atomic<float> inPeak { -120.0f };
+    std::atomic<float> inPeakHold { -200.0f };
     std::atomic<long long> sessionSamples { 0 };   // samples analysed in the current session
 
     sjam::SafetyStage safety;
@@ -106,6 +110,7 @@ private:
     std::atomic<bool> startRequested { false }, stopRequested { false }, running { false };
     std::atomic<int> tapRequests { 0 };
     std::atomic<int> nudgeRequests { 0 };
+    std::vector<float> pendingClicks;   // guarded by lock
     RunSettings pendingSettings;   // guarded by lock
 
     // analysis-thread state
@@ -116,6 +121,15 @@ private:
     std::unique_ptr<juce::AudioFormatWriter> writer;
     std::unique_ptr<juce::FileOutputStream> alertsStream, gainStream;
     int gainLogCounter = 0;
+    // v3.0 event bookkeeping (analysis thread)
+    int nextGroup = 0, currentGroup = -1;
+    double lastEventT = -1e9, lastClipT = -1e9, lastSilentEventT = -1e9, lastWarnT = -1e9;
+    int silentEventsRecent = 0;
+    std::deque<std::pair<double, float>> outHist;   // (time, peak dBFS) for the last few seconds
+    juce::String warningText;
+    double warningUntil = -1;
+    float recentOutMax (double now, double window) const;
+    sjam::Event makeEvent (double t, float hz, const char* source, float gainDb, bool& backOff);
     RunSettings settings;
     int lastHowlCount = 0, notchCount = 0, tapsHandled = 0;
     bool sessionActive = false;

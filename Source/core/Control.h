@@ -121,10 +121,10 @@ public:
         double fastIntervalSec = 0.5;
         float slowZoneDb = 6.0f;        // go slow within this of the last event's gain
         float backoffDb = 6.0f;
+        float floorBelowStartDb = 20.0f; // v3.0: gain never backs off below start - this
+        double minBackoffGapSec = 1.0;   // v3.0: at most one back-off per second while holding
         double holdSec = 3.0;
-        double maxRunSec = 600.0;
-        int maxEvents = 30;
-        double dwellAtMaxSec = 20.0;
+        double maxRunSec = 1800.0;       // safety backstop only; normally you press Stop
     };
 
     Settings s;
@@ -136,6 +136,7 @@ public:
         gainDb = s.startDb;
         events = 0;
         lastEventGain = 1e9f;
+        lastBackoff = -1e9;
         fast = true;
         atMaxSince = -1;
         endReason.clear();
@@ -155,8 +156,12 @@ public:
         atMaxSince = -1;
     }
 
+    float floorDb() const { return s.startDb - s.floorBelowStartDb; }
+
     // nearFeedback: something in the spectrum is starting to build (see Flagger::somethingBuilding)
-    void onFrame (double t, bool eventHappened, bool nearFeedback = false)
+    // backOff: false for events the app's own loop can't be causing (it isn't sending anything),
+    //          or for further events in the same moment - they are logged but don't cut the gain again.
+    void onFrame (double t, bool eventHappened, bool nearFeedback = false, bool backOff = true)
     {
         switch (state)
         {
@@ -176,11 +181,14 @@ public:
         if (eventHappened)
         {
             ++events;
-            lastEventGain = gainDb;
-            gainDb -= s.backoffDb;
-            state = State::Holding;
-            holdUntil = t + s.holdSec;
-            if (events >= s.maxEvents) { stop ("Captured the maximum number of events"); return; }
+            if (backOff && (state != State::Holding || t - lastBackoff >= s.minBackoffGapSec))
+            {
+                lastEventGain = gainDb;
+                gainDb = std::max (floorDb(), gainDb - s.backoffDb);
+                lastBackoff = t;
+                state = State::Holding;
+                holdUntil = t + s.holdSec;
+            }
             return;
         }
 
@@ -192,8 +200,7 @@ public:
 
         if (gainDb >= s.maxDb)
         {
-            if (atMaxSince < 0) atMaxSince = t;
-            if (t - atMaxSince >= s.dwellAtMaxSec) stop ("Reached maximum gain without more feedback");
+            if (atMaxSince < 0) atMaxSince = t;   // v3.0: sit at the cap until you press Stop
             return;
         }
         atMaxSince = -1;
@@ -215,10 +222,11 @@ public:
     int eventCount() const { return events; }
     const std::string& getEndReason() const { return endReason; }
     double elapsed (double t) const { return t - t0; }
+    double secondsAtCap (double t) const { return atMaxSince < 0 ? 0.0 : t - atMaxSince; }
 
 private:
     State state = State::Idle;
-    double t0 = 0, lastStep = 0, holdUntil = 0, atMaxSince = -1;
+    double t0 = 0, lastStep = 0, holdUntil = 0, atMaxSince = -1, lastBackoff = -1e9;
     float gainDb = -30.0f, lastEventGain = 1e9f;
     bool fast = true;
     int events = 0;
@@ -267,6 +275,7 @@ public:
     std::atomic<int> howlCount { 0 };     // read by analysis thread
     std::atomic<float> currentDbOut { -120.0f };
     std::atomic<float> outPeakDb { -120.0f };
+    std::atomic<float> outPeakHold { -200.0f };  // max since the analysis thread last took it (exchange)
 
     // notch requests (analysis thread writes freq, then bumps count)
     std::array<std::atomic<float>, kMaxNotches> notchHz {};
@@ -325,7 +334,9 @@ public:
             out[i] = y;
         }
         currentDbOut.store (curDb);
-        outPeakDb.store (20.0f * std::log10 (peak + 1e-9f));
+        const float blockPeakDb = 20.0f * std::log10 (peak + 1e-9f);
+        outPeakDb.store (blockPeakDb);
+        if (blockPeakDb > outPeakHold.load()) outPeakHold.store (blockPeakDb);
     }
 
     float getCurrentDb() const { return curDb; }

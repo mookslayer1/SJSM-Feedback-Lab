@@ -102,7 +102,7 @@ struct Labeler
 
     enum Kind { Negative, HardNegative, Positive, Ignore };
 
-    struct Onset { double t; float f; };
+    struct Onset { double t; float f; bool human = false; };
     std::vector<Onset> onsets, rejected, pending;
 
     explicit Labeler (const std::vector<Event>& ev)
@@ -110,6 +110,8 @@ struct Labeler
         std::vector<Event> conf;
         for (auto& e : ev)
         {
+            // v3.0: events while the mic was clipping are distortion, not clean examples - left out
+            if (e.hasFlag ("mic_clipped")) { pending.push_back ({ e.t, e.freqHz }); continue; }
             if (e.status == "confirmed") conf.push_back (e);
             else if (e.status == "rejected") rejected.push_back ({ e.t, e.freqHz });
             else pending.push_back ({ e.t, e.freqHz });
@@ -120,8 +122,8 @@ struct Labeler
         {
             bool merged = false;
             for (auto& o : onsets)
-                if (centsBetween (o.f, e.freqHz) < kMatchCents && std::fabs (e.t - o.t) < 2.0) { o.t = std::min (o.t, e.t); merged = true; break; }
-            if (! merged) onsets.push_back ({ e.t, e.freqHz });
+                if (centsBetween (o.f, e.freqHz) < kMatchCents && std::fabs (e.t - o.t) < 2.0) { o.t = std::min (o.t, e.t); o.human = o.human || e.isHuman(); merged = true; break; }
+            if (! merged) onsets.push_back ({ e.t, e.freqHz, e.isHuman() });
         }
     }
 
@@ -251,7 +253,10 @@ private:
 };
 
 template <typename IsAlert>
-EvalResult evaluate (const std::vector<EvalSession>& sessions, IsAlert&& isAlert, std::vector<EvalTrack>* falseAlarmLog = nullptr, int minFrames = kAlertFrames)
+// humanOnly: only count events YOU marked (tap/click) - the fair test for the
+// rule-based flagger, which otherwise gets credit for finding its own events.
+EvalResult evaluate (const std::vector<EvalSession>& sessions, IsAlert&& isAlert, std::vector<EvalTrack>* falseAlarmLog = nullptr,
+                     int minFrames = kAlertFrames, bool humanOnly = false)
 {
     EvalResult r;
     std::vector<double> leads;
@@ -284,7 +289,10 @@ EvalResult evaluate (const std::vector<EvalSession>& sessions, IsAlert&& isAlert
             if (! matched && ! neutral) { ++r.falseAlarms; if (falseAlarmLog) falseAlarmLog->push_back (row); }
         }
         for (size_t i = 0; i < s.onsets.size(); ++i)
+        {
+            if (humanOnly && ! s.onsets[i].human) { --r.onsets; continue; }
             if (firstHit[i] < 1e8) { ++r.detected; leads.push_back (s.onsets[i].t - firstHit[i]); }
+        }
     }
     if (! leads.empty())
     {

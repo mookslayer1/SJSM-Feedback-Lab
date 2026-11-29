@@ -4,7 +4,7 @@ cmake_minimum_required(VERSION 3.22)
 set(CMAKE_OSX_DEPLOYMENT_TARGET "11.0" CACHE STRING "Minimum macOS version")
 set(CMAKE_OSX_ARCHITECTURES "arm64;x86_64" CACHE STRING "Build for Apple Silicon and Intel")
 
-project(SJAMFeedbackLab VERSION 2.0.0)
+project(SJAMFeedbackLab VERSION 3.0.0)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -25,8 +25,8 @@ FetchContent_MakeAvailable(JUCE)
 juce_add_gui_app(FeedbackLab
     COMPANY_NAME "SJAM Audio"
     BUNDLE_ID com.sjamaudio.feedbacklab
-    PRODUCT_NAME "SJAM Feedback Lab v2.0"
-    VERSION 2.0.0
+    PRODUCT_NAME "SJAM Feedback Lab v3.0"
+    VERSION 3.0.0
     MICROPHONE_PERMISSION_ENABLED TRUE
     MICROPHONE_PERMISSION_TEXT "SJAM Feedback Lab listens to your microphone to record and learn feedback events.")
 

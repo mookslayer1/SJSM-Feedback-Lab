@@ -13,9 +13,13 @@ public:
         repaint();
     }
     void paint (juce::Graphics& g) override;
+    void mouseDown (const juce::MouseEvent& e) override;
+
+    std::function<void (float)> onClickHz;   // set by the Run page: click = log a feedback event there
 
 private:
     float xFor (float hz) const;
+    float hzFor (float x) const;
     float yFor (float db) const;
     Engine::Snapshot snap;
     std::vector<sjam::Event> events;
@@ -80,7 +84,7 @@ private:
     juce::Label micLabel { {}, "Mic channel (what the app listens to)" }, outLabel { {}, "Send the loop to" };
     juce::ComboBox micCombo, outCombo;
     LabelledSlider startGain { "Start gain", -60, 0, 0.5, -30, " dB" };
-    LabelledSlider maxGain { "Maximum gain (hard cap)", -20, 30, 0.5, 18, " dB" };
+    LabelledSlider maxGain { "Maximum gain (hard cap)", -20, 40, 0.5, 18, " dB" };
     LabelledSlider fastStepDb { "Fast step (nothing building)", 0.5, 3.0, 0.1, 1.0, " dB" };
     LabelledSlider fastStepSec { "Fast step every", 0.2, 3.0, 0.1, 0.5, " s" };
     LabelledSlider stepDb { "Slow step (near feedback)", 0.1, 2.0, 0.1, 0.5, " dB" };
@@ -88,19 +92,18 @@ private:
     LabelledSlider backoff { "Back-off on each event", 3, 15, 0.5, 6, " dB" };
     LabelledSlider ceiling { "Howl guard (output ceiling)", -30, -3, 0.5, -10, " dBFS" };
     LabelledSlider listenSecs { "Quiet Listen step", 5, 60, 1, 10, " s" };
-    LabelledSlider maxMinutes { "Max run time", 1, 30, 1, 10, " min" };
-    LabelledSlider maxEvents { "Stop after this many events", 5, 100, 1, 30, "" };
+    LabelledSlider maxMinutes { "Safety stop after", 5, 120, 1, 30, " min" };
     juce::ToggleButton notchToggle { "Notch each captured frequency (so the next one can appear)" };
     juce::Label venueLabel { {}, "Venue" }, micNameLabel { {}, "Microphone" }, notesLabel { {}, "Notes" };
     juce::TextEditor venueEdit, micNameEdit, notesEdit;
 
     // Run
     juce::TextButton startButton { "Listen + Run" }, stopButton { "Stop" }, panicButton { "PANIC  (Esc)" }, markButton { "Mark feedback  (Space)" };
-    juce::Label stateLabel, detailLabel, messageLabel, helpLabel;
+    juce::Label stateLabel, detailLabel, messageLabel, helpLabel, warningLabel;
     SpectrumView spectrum;
     EventListModel listModel;
     juce::ListBox eventList { "events", &listModel };
-    juce::TextButton confirmButton { "Confirm  (Y)" }, rejectButton { "Reject  (N)" }, reviewButton { "Review a past session..." };
+    juce::TextButton confirmButton { "Confirm  (Y)" }, rejectButton { "Reject  (N)" }, confirmAllButton { "Confirm all pending" }, reviewButton { "Review a past session..." };
     juce::TextButton loadModelButton { "Load model..." }, trainButton { "Train model" };
     LabelledSlider threshold { "Model alert threshold", 0.3, 0.99, 0.01, 0.8, "" };
     juce::Label modelLabel;

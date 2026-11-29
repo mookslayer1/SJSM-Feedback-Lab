@@ -59,7 +59,9 @@ void Engine::audioDeviceIOCallbackWithContext (const float* const* in, int numIn
 
     auto range = juce::FloatVectorOperations::findMinAndMax (x, numSamples);
     const float pk = juce::jmax (std::abs (range.getStart()), std::abs (range.getEnd()));
-    inPeak.store (juce::Decibels::gainToDecibels (pk, -120.0f));
+    const float pkDb = juce::Decibels::gainToDecibels (pk, -120.0f);
+    inPeak.store (pkDb);
+    if (pkDb > inPeakHold.load()) inPeakHold.store (pkDb);
 
     // hand the mic signal to the analysis thread
     if (fifo.getFreeSpace() >= numSamples)
@@ -153,7 +155,10 @@ void Engine::setEventStatus (int index, const juce::String& status)
 {
     std::lock_guard<std::mutex> g (lock);
     if (index < 0 || index >= (int) events.size()) return;
-    events[(size_t) index].status = status.toStdString();
+    const int grp = events[(size_t) index].group;
+    for (size_t i = 0; i < events.size(); ++i)
+        if ((int) i == index || (grp >= 0 && events[i].group == grp))
+            events[i].status = status.toStdString();
     saveEventsLocked();
     eventsVersion.fetch_add (1);
 }
@@ -291,6 +296,16 @@ void Engine::beginSessionOnAnalysisThread()
     if (gainStream->openedOk()) gainStream->writeText ("time_s,target_gain_db,actual_gain_db,state,ramp,mic_peak_dbfs,out_peak_dbfs,note\n", false, false, nullptr);
     gainLogCounter = 0;
     nudgeRequests.store (0);
+    nextGroup = 0; currentGroup = -1;
+    lastEventT = lastClipT = lastSilentEventT = lastWarnT = -1e9;
+    silentEventsRecent = 0;
+    outHist.clear();
+    warningText.clear();
+    warningUntil = -1;
+    {
+        std::lock_guard<std::mutex> g (lock);
+        pendingClicks.clear();
+    }
 
     Analyzer::Config c;
     c.sampleRate = sr;
@@ -310,7 +325,6 @@ void Engine::beginSessionOnAnalysisThread()
     controller.s.backoffDb = settings.backoffDb;
     controller.s.holdSec = settings.holdSec;
     controller.s.maxRunSec = settings.listenSec + settings.maxRunMinutes * 60.0;
-    controller.s.maxEvents = settings.maxEvents;
     controller.start (0.0);
 
     safety.notchRequested.store (0);
@@ -336,7 +350,7 @@ void Engine::beginSessionOnAnalysisThread()
 
     SessionInfo info;
     info["app"] = "SJAM Feedback Lab";
-    info["app_version"] = "2.0";
+    info["app_version"] = "3.0";
     info["feature_version"] = std::to_string (kFeatureVersion);
     info["sample_rate"] = fmt (sr, 0).toStdString();
     info["listen_seconds"] = fmt (settings.listenSec, 1).toStdString();
@@ -370,7 +384,7 @@ void Engine::endSessionOnAnalysisThread (const juce::String& reason)
 
     SessionInfo info;
     info["app"] = "SJAM Feedback Lab";
-    info["app_version"] = "2.0";
+    info["app_version"] = "3.0";
     info["feature_version"] = std::to_string (kFeatureVersion);
     info["sample_rate"] = fmt (sr, 0).toStdString();
     info["listen_seconds"] = fmt (settings.listenSec, 1).toStdString();
@@ -405,11 +419,84 @@ void Engine::endSessionOnAnalysisThread (const juce::String& reason)
     message ("Run ended (" + reason + "). " + juce::String (nEvents) + " events saved - review them below.");
 }
 
+float Engine::recentOutMax (double now, double window) const
+{
+    float m = -200.0f;
+    for (auto& p : outHist)
+        if (now - p.first <= window) m = juce::jmax (m, p.second);
+    return m;
+}
+
+// Builds an event with its group and flags, and decides whether it should cut the gain.
+Event Engine::makeEvent (double t, float hz, const char* source, float gainDb, bool& backOff)
+{
+    Event e;
+    e.t = t; e.freqHz = hz; e.source = source; e.status = "pending"; e.gainDb = gainDb;
+
+    // events within half a second of the previous one are the same moment
+    const bool sameMoment = (t - lastEventT) <= 0.5 && currentGroup >= 0;
+    if (! sameMoment) currentGroup = nextGroup++;
+    e.group = currentGroup;
+    lastEventT = t;
+
+    juce::StringArray flags;
+    // the app can't be causing this: it has sent almost nothing to the PA for the last half second
+    const bool silent = ! controller.outputActive() || recentOutMax (t, 0.5) < -80.0f;
+    if (silent)
+    {
+        flags.add ("app_silent");
+        lastSilentEventT = t;
+        ++silentEventsRecent;
+    }
+    if (t - lastClipT <= 1.0) flags.add ("mic_clipped");
+    e.note = flags.joinIntoString (";").toStdString();
+
+    backOff = ! silent && ! sameMoment;
+    return e;
+}
+
+void Engine::clickEvent (float hz)
+{
+    if (! running.load() || hz < 20.0f) return;
+    std::lock_guard<std::mutex> g (lock);
+    pendingClicks.push_back (hz);
+}
+
+void Engine::confirmAllPending()
+{
+    std::lock_guard<std::mutex> g (lock);
+    int n = 0;
+    for (auto& e : events)
+        if (e.status == "pending") { e.status = "confirmed"; ++n; }
+    if (n > 0)
+    {
+        saveEventsLocked();
+        eventsVersion.fetch_add (1);
+    }
+    lastMessage = "Confirmed " + juce::String (n) + " pending events.";
+}
+
 void Engine::handleFrame (const Frame& fr)
 {
     const bool active = sessionActive && controller.outputActive();
     const float gdb = controller.getGainDb();
-    bool ev = false;
+    bool ev = false;          // an event happened this frame
+    bool cutGain = false;     // ...and it should cut the app's gain
+
+    // levels since the last frame
+    const float outPk = safety.outPeakHold.exchange (-200.0f);
+    const float micPk = inPeakHold.exchange (-200.0f);
+    outHist.push_back ({ fr.timeSec, outPk });
+    while (! outHist.empty() && fr.timeSec - outHist.front().first > 6.0) outHist.pop_front();
+    if (sessionActive && micPk >= -0.5f) lastClipT = fr.timeSec;
+
+    auto logEvent = [&] (float hz, const char* source) {
+        bool back = false;
+        Event e = makeEvent (fr.timeSec, hz, source, gdb, back);
+        addEvent (e);
+        ev = true;
+        if (back && active) cutGain = true;
+    };
 
     // key taps ("I can hear it starting")
     const int tr = tapRequests.load();
@@ -419,15 +506,32 @@ void Engine::handleFrame (const Frame& fr)
         if (! sessionActive) continue;
         float fq = 0;
         Flagger::strongestCandidate (fr, fq);
-        addEvent ({ fr.timeSec, fq, "tap", "pending", gdb });
-        if (active) ev = true;
+        logEvent (fq, "tap");
+    }
+
+    // clicks on the RTA: use the tracked peak nearest the click (within a semitone), else the click itself
+    std::vector<float> clicks;
+    {
+        std::lock_guard<std::mutex> g (lock);
+        clicks.swap (pendingClicks);
+    }
+    for (float hz : clicks)
+    {
+        if (! sessionActive) break;
+        float best = hz, bestC = 100.0f;
+        for (auto& tf : fr.tracks)
+        {
+            const float c = centsBetween (tf.freqHz, hz);
+            if (c < bestC) { bestC = c; best = tf.freqHz; }
+        }
+        logEvent (best, "click");
     }
 
     // automatic buildup flags
     if (active)
     {
         Flagger::Flag f;
-        if (flagger.check (fr, f)) { addEvent ({ fr.timeSec, f.freq, "auto", "pending", gdb }); ev = true; }
+        if (flagger.check (fr, f)) logEvent (f.freq, "auto");
     }
 
     // howl guard fired on the audio thread
@@ -435,20 +539,37 @@ void Engine::handleFrame (const Frame& fr)
     if (hc != lastHowlCount)
     {
         lastHowlCount = hc;
-        if (sessionActive)
+        if (active) cutGain = true;   // the audio thread already pulled back; keep the target in step
+        if (sessionActive && ! ev)
         {
-            if (! ev)
-            {
-                float fq = 0;
-                Flagger::strongestCandidate (fr, fq);
-                addEvent ({ fr.timeSec, fq, "howl", "pending", gdb });
-            }
-            ev = true;
+            float fq = 0;
+            Flagger::strongestCandidate (fr, fq);
+            logEvent (fq, "howl");
         }
     }
 
+    // warnings (most important wins; each stays up for a few seconds)
+    if (sessionActive)
+    {
+        if (fr.timeSec - lastSilentEventT > 10.0) silentEventsRecent = 0;
+        juce::String w;
+        if (fr.timeSec - lastClipT <= 2.0)
+            w = "Mic input is clipping (0 dBFS) - turn the mic channel's preamp down on the desk. Events while clipping are left out of training.";
+        else if (silentEventsRecent >= 2)
+            w = "Feedback while the app is sending almost nothing to the PA - the mic is reaching the PA another way. Check the mic's channel isn't routed to LR on the desk.";
+        else if (controller.getState() == RunController::State::Ramping && gdb >= 6.0f
+                 && controller.elapsed (fr.timeSec) > settings.listenSec + 5.0 && recentOutMax (fr.timeSec, 5.0) < -60.0f)
+            w = "The app is at " + juce::String (gdb, 1) + " dB but only sending about " + juce::String (recentOutMax (fr.timeSec, 5.0), 0)
+              + " dBFS to the PA - too quiet to feed back. Raise the USB return channel's trim/fader on the desk.";
+        else if (controller.getState() == RunController::State::Ramping && controller.secondsAtCap (fr.timeSec) > 10.0)
+            w = "At the gain cap with no feedback - waiting for you. Press Stop, or raise the cap or the desk return level.";
+        if (w.isNotEmpty()) { warningText = w; warningUntil = fr.timeSec + 3.0; }
+        else if (fr.timeSec > warningUntil) warningText.clear();
+    }
+    else warningText.clear();
+
     // optional notch so the next feedback frequency can show itself
-    if (ev && settings.notchCaptured && notchCount < SafetyStage::kMaxNotches)
+    if (cutGain && settings.notchCaptured && notchCount < SafetyStage::kMaxNotches)
     {
         float hz = 0;
         {
@@ -466,7 +587,7 @@ void Engine::handleFrame (const Frame& fr)
     {
         const int nd = nudgeRequests.exchange (0);
         if (nd != 0) controller.nudge ((float) nd);
-        controller.onFrame (fr.timeSec, ev, Flagger::somethingBuilding (fr));
+        controller.onFrame (fr.timeSec, ev && cutGain, Flagger::somethingBuilding (fr), cutGain);
         safety.targetDb.store (controller.getGainDb());
         safety.outputOn.store (controller.outputActive());
 
@@ -486,7 +607,7 @@ void Engine::handleFrame (const Frame& fr)
                 gainStream->writeText (fmt (fr.timeSec, 3) + "," + fmt (controller.getGainDb(), 2) + ","
                                        + fmt (safety.currentDbOut.load(), 2) + "," + stName + ","
                                        + (controller.isFast() ? "fast" : "slow") + ","
-                                       + fmt (inPeak.load(), 1) + "," + fmt (safety.outPeakDb.load(), 1)
+                                       + fmt (micPk, 1) + "," + fmt (outPk, 1)
                                        + (nd != 0 ? ",nudge" : "") + "\n", false, false, nullptr);
             }
         }
@@ -550,7 +671,10 @@ void Engine::handleFrame (const Frame& fr)
     std::lock_guard<std::mutex> g (lock);
     snap.spectrum = std::move (spec);
     snap.tracks = std::move (views);
+    if (sessionActive && controller.getState() == RunController::State::Ramping && controller.secondsAtCap (fr.timeSec) > 0)
+        st = "At the gain cap - waiting for you to press Stop";
     snap.stateText = st;
+    snap.warning = warningText;
     snap.targetDb = sessionActive && controller.outputActive() ? controller.getGainDb() : -120.0f;
     snap.maxDb = settings.maxDb;
     snap.rampFast = controller.isFast();

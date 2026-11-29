@@ -36,7 +36,7 @@ SimResult simulate (unsigned seed, double seconds, const Room& roomIn)
 
     Analyzer::Config ac; ac.sampleRate = fs;
     RunController rc; rc.s.listenSec = 5; // everything else: the app's real defaults
-    rc.s.maxRunSec = seconds; rc.s.maxEvents = 1000;
+    rc.s.maxRunSec = seconds;
     ac.baselineEndSec = rc.s.listenSec;
     Analyzer an (ac);
     Flagger fl;
@@ -107,7 +107,7 @@ SimResult simulate (unsigned seed, double seconds, const Room& roomIn)
             float gdb = rc.getGainDb();
             if (rc.outputActive() && fl.check (fr, f))
             {
-                res.events.push_back ({ fr.timeSec, f.freq, "auto", "pending", gdb });
+                res.events.push_back ({ fr.timeSec, f.freq, "auto", "pending", gdb, -1, "" });
                 ev = true; ++res.flags;
                 if (res.firstEvent < 0) res.firstEvent = fr.timeSec;
             }
@@ -115,7 +115,7 @@ SimResult simulate (unsigned seed, double seconds, const Room& roomIn)
             {
                 lastHowl = hc; ++res.howls;
                 float fq = 0;
-                if (! ev && Flagger::strongestCandidate (fr, fq)) res.events.push_back ({ fr.timeSec, fq, "howl", "pending", gdb });
+                if (! ev && Flagger::strongestCandidate (fr, fq)) res.events.push_back ({ fr.timeSec, fq, "howl", "pending", gdb, -1, "" });
                 ev = true;
             }
             if (ev && notchCount < SafetyStage::kMaxNotches && ! res.events.empty())
@@ -213,6 +213,31 @@ int main()
         check (std::fabs (up - before - 1.0f) < 1e-4f && r2.getGainDb() <= r2.s.maxDb + 1e-4f, "manual nudge moves 1 dB and can never pass the cap");
     }
 
+    // 1d) v3.0: back-offs can't stack into the abyss; the run waits at the cap
+    {
+        RunController rc; rc.start (0);
+        const double hop = 1024.0 / 48000.0;
+        for (double t = 0; t < 11; t += hop) rc.onFrame (t, false);
+        // a burst of 60 events, 0.2 s apart (the kind of thing that happened in your runs)
+        double t = 11;
+        for (int i = 0; i < 60; ++i, t += 0.2) rc.onFrame (t, true);
+        std::printf ("     after 60 rapid events: gain %.1f dB (floor %.1f dB)\n", rc.getGainDb(), rc.floorDb());
+        check (rc.getGainDb() >= rc.floorDb() - 1e-3f, "gain never backs off below the floor");
+        RunController r2; r2.start (0);
+        for (double tt = 0; tt < 11; tt += hop) r2.onFrame (tt, false);
+        float g = r2.getGainDb();
+        r2.onFrame (11.0, true); r2.onFrame (11.1, true); r2.onFrame (11.2, true);
+        check (std::fabs ((g - r2.getGainDb()) - r2.s.backoffDb) < 1e-3f, "events in the same moment back off only once");
+        RunController r3; r3.start (0);
+        r3.onFrame (11.0, false);
+        float g3 = r3.getGainDb();
+        r3.onFrame (11.1, true, false, false);
+        check (std::fabs (r3.getGainDb() - g3) < 1e-3f, "events the app's loop can't cause don't cut the gain");
+        RunController r4; r4.start (0);
+        for (double tt = 0; tt < 600; tt += hop) r4.onFrame (tt, false);
+        check (r4.getState() == RunController::State::Ramping && r4.getGainDb() >= r4.s.maxDb, "run sits at the cap and waits for Stop");
+    }
+
     // 2) closed-loop sessions
     std::vector<SimResult> sims;
     for (unsigned s = 0; s < 5; ++s)
@@ -220,7 +245,7 @@ int main()
         Room r = room;
         // vary the room a little each session (different positions/venues)
         for (auto& d : r.d) d += (int) (s * 37) % 211;
-        sims.push_back (simulate (100 + s, 120.0, r));
+        sims.push_back (simulate (100 + s, 200.0, r));
         int conf = 0, rej = 0;
         for (auto& e : sims.back().events) (e.status == "confirmed" ? conf : rej)++;
         std::printf ("     session %u: %d auto flags, %d howl pull-backs, %d confirmed, %d rejected, mic peak ok\n",
@@ -278,6 +303,17 @@ int main()
     saveEvents ("/tmp/test_events.csv", sims[0].events);
     auto ev2 = loadEvents ("/tmp/test_events.csv");
     check (ev2.size() == sims[0].events.size() && ev2[0].status == sims[0].events[0].status, "events.csv round-trip");
+    {
+        Event e3; e3.t = 1.5; e3.freqHz = 440.0f; e3.source = "click"; e3.status = "confirmed"; e3.gainDb = -3.0f; e3.group = 7; e3.note = "app_silent;mic_clipped";
+        std::vector<Event> v { e3 };
+        saveEvents ("/tmp/test_events3.csv", v);
+        auto r = loadEvents ("/tmp/test_events3.csv");
+        check (r.size() == 1 && r[0].group == 7 && r[0].hasFlag ("mic_clipped") && r[0].isHuman(), "v3.0 events keep group, flags and source");
+        // a v2.0 file (5 columns) still loads
+        { std::ofstream f ("/tmp/test_events_v2.csv"); f << "time_s,freq_hz,source,status,gain_db\n2.0,500.00,tap,confirmed,-4.00\r\n"; }
+        auto o = loadEvents ("/tmp/test_events_v2.csv");
+        check (o.size() == 1 && o[0].status == "confirmed" && o[0].group == -1 && o[0].note.empty(), "older events.csv files still load");
+    }
 
     std::printf ("\n%s (%d failures)\n", fails ? "SOME TESTS FAILED" : "ALL TESTS PASSED", fails);
     return fails ? 1 : 0;

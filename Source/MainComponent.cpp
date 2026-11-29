@@ -69,6 +69,17 @@ float SpectrumView::xFor (float hz) const
     return (std::log (juce::jlimit (Engine::kSpecLoHz, Engine::kSpecHiHz, hz)) - lo) / (hi - lo) * (float) getWidth();
 }
 
+float SpectrumView::hzFor (float x) const
+{
+    const float lo = std::log (Engine::kSpecLoHz), hi = std::log (Engine::kSpecHiHz);
+    return std::exp (lo + juce::jlimit (0.0f, 1.0f, x / (float) juce::jmax (1, getWidth())) * (hi - lo));
+}
+
+void SpectrumView::mouseDown (const juce::MouseEvent& e)
+{
+    if (snap.running && onClickHz) onClickHz (hzFor ((float) e.x));
+}
+
 float SpectrumView::yFor (float db) const
 {
     const float top = 0.0f, bottom = -120.0f;
@@ -129,6 +140,13 @@ void SpectrumView::paint (juce::Graphics& g)
         g.fillEllipse (x - r, y - r, 2 * r, 2 * r);
     }
 
+    if (snap.running)
+    {
+        g.setColour (kDim);
+        g.setFont (juce::Font (juce::FontOptions (12.0f)));
+        g.drawText ("Click where you hear feedback to log it", getLocalBounds().reduced (8, 4), juce::Justification::topRight);
+    }
+
     g.setColour (kDim);
     g.drawRect (getLocalBounds());
 }
@@ -147,8 +165,20 @@ void EventListModel::paintListBoxItem (int row, juce::Graphics& g, int w, int h,
     g.drawText (juce::String (e.freqHz, 0) + " Hz", 8 + col, 0, col, h, juce::Justification::centredLeft);
     g.drawText (juce::String (e.source), 8 + 2 * col, 0, col, h, juce::Justification::centredLeft);
     g.drawText ("gain " + juce::String (e.gainDb, 1) + " dB", 8 + 3 * col, 0, col + 20, h, juce::Justification::centredLeft);
+    juce::String extra;
+    if (e.hasFlag ("app_silent")) extra << " not app loop";
+    if (e.hasFlag ("mic_clipped")) extra << " clipped";
+    if (extra.isNotEmpty())
+    {
+        g.setColour (kDim);
+        g.setFont (juce::Font (juce::FontOptions (12.0f)));
+        g.drawText (extra.trim(), 8 + 4 * col + 24, 0, col, h, juce::Justification::centredLeft);
+        g.setFont (juce::Font (juce::FontOptions (14.0f)));
+    }
     g.setColour (sc);
-    g.drawText (juce::String (e.status).toUpperCase(), 8 + 5 * col, 0, col - 8, h, juce::Justification::centredLeft);
+    juce::String st = juce::String (e.status).toUpperCase();
+    if (e.group >= 0) st << "  (moment " << e.group << ")";
+    g.drawText (st, 8 + 5 * col, 0, col - 8, h, juce::Justification::centredLeft);
 }
 
 // ---------------------------------------------------------------------------
@@ -174,7 +204,7 @@ MainComponent::MainComponent()
     for (auto* c : { (juce::Component*) &micLabel, (juce::Component*) &outLabel, (juce::Component*) &micCombo, (juce::Component*) &outCombo,
                      (juce::Component*) &startGain, (juce::Component*) &maxGain, (juce::Component*) &fastStepDb, (juce::Component*) &fastStepSec, (juce::Component*) &stepDb, (juce::Component*) &stepSec,
                      (juce::Component*) &backoff, (juce::Component*) &ceiling, (juce::Component*) &listenSecs, (juce::Component*) &maxMinutes,
-                     (juce::Component*) &maxEvents, (juce::Component*) &notchToggle, (juce::Component*) &venueLabel, (juce::Component*) &micNameLabel,
+                     (juce::Component*) &notchToggle, (juce::Component*) &venueLabel, (juce::Component*) &micNameLabel,
                      (juce::Component*) &notesLabel, (juce::Component*) &venueEdit, (juce::Component*) &micNameEdit, (juce::Component*) &notesEdit })
         setupPage.addAndMakeVisible (*c);
     noFocus (micCombo); noFocus (outCombo); noFocus (notchToggle);
@@ -188,11 +218,11 @@ MainComponent::MainComponent()
 
     // ---- Run page
     for (auto* c : { (juce::Component*) &startButton, (juce::Component*) &stopButton, (juce::Component*) &panicButton, (juce::Component*) &markButton,
-                     (juce::Component*) &stateLabel, (juce::Component*) &detailLabel, (juce::Component*) &messageLabel, (juce::Component*) &helpLabel,
-                     (juce::Component*) &spectrum, (juce::Component*) &eventList, (juce::Component*) &confirmButton, (juce::Component*) &rejectButton,
+                     (juce::Component*) &stateLabel, (juce::Component*) &detailLabel, (juce::Component*) &messageLabel, (juce::Component*) &helpLabel, (juce::Component*) &warningLabel,
+                     (juce::Component*) &spectrum, (juce::Component*) &eventList, (juce::Component*) &confirmButton, (juce::Component*) &rejectButton, (juce::Component*) &confirmAllButton,
                      (juce::Component*) &reviewButton, (juce::Component*) &loadModelButton, (juce::Component*) &trainButton, (juce::Component*) &threshold, (juce::Component*) &modelLabel })
         runPage.addAndMakeVisible (*c);
-    for (auto* b : { &startButton, &stopButton, &panicButton, &markButton, &confirmButton, &rejectButton, &reviewButton, &loadModelButton, &trainButton })
+    for (auto* b : { &startButton, &stopButton, &panicButton, &markButton, &confirmButton, &rejectButton, &confirmAllButton, &reviewButton, &loadModelButton, &trainButton })
         noFocus (*b);
     startButton.setColour (juce::TextButton::buttonColourId, juce::Colour (0xff2d6a3e));
     panicButton.setColour (juce::TextButton::buttonColourId, juce::Colour (0xff8a1f1f));
@@ -203,7 +233,12 @@ MainComponent::MainComponent()
     messageLabel.setColour (juce::Label::textColourId, kDim);
     modelLabel.setColour (juce::Label::textColourId, kDim);
     helpLabel.setColour (juce::Label::textColourId, kDim);
-    helpLabel.setText ("Space = I can hear it starting   Esc = PANIC   + / - = nudge gain 1 dB   Y / N = confirm / reject the selected event", juce::dontSendNotification);
+    warningLabel.setColour (juce::Label::textColourId, kBad);
+    warningLabel.setFont (juce::Font (juce::FontOptions (15.0f, juce::Font::bold)));
+    noFocus (spectrum);
+    spectrum.onClickHz = [this] (float hz) { engine.clickEvent (hz); };
+    confirmAllButton.onClick = [this] { engine.confirmAllPending(); };
+    helpLabel.setText ("Space or click the RTA = feedback   Esc = PANIC   + / - = nudge gain 1 dB   Y / N = confirm / reject (applies to the whole moment)", juce::dontSendNotification);
     eventList.setRowHeight (24);
     eventList.setColour (juce::ListBox::backgroundColourId, kBg);
     modelLabel.setText ("No model yet. Review your events, then press Train model - it loads automatically when it's done.", juce::dontSendNotification);
@@ -300,7 +335,7 @@ void MainComponent::resized()
         outLabel.setBounds (left.removeFromTop (22));
         outCombo.setBounds (left.removeFromTop (26));
 
-        for (auto* s : { &startGain, &maxGain, &fastStepDb, &fastStepSec, &stepDb, &stepSec, &backoff, &ceiling, &listenSecs, &maxMinutes, &maxEvents })
+        for (auto* s : { &startGain, &maxGain, &fastStepDb, &fastStepSec, &stepDb, &stepSec, &backoff, &ceiling, &listenSecs, &maxMinutes })
         {
             s->setBounds (right.removeFromTop (28));
             right.removeFromTop (3);
@@ -324,6 +359,7 @@ void MainComponent::resized()
         detailLabel.setBounds (r.removeFromTop (24));
         messageLabel.setBounds (r.removeFromTop (22));
         helpLabel.setBounds (r.removeFromTop (20));
+        warningLabel.setBounds (r.removeFromTop (24));
         r.removeFromTop (4);
         auto modelRow = r.removeFromBottom (30);
         trainButton.setBounds (modelRow.removeFromLeft (130).reduced (2));
@@ -336,6 +372,7 @@ void MainComponent::resized()
         auto btns = bottom.removeFromRight (220);
         confirmButton.setBounds (btns.removeFromTop (40).reduced (4));
         rejectButton.setBounds (btns.removeFromTop (40).reduced (4));
+        confirmAllButton.setBounds (btns.removeFromTop (40).reduced (4));
         reviewButton.setBounds (btns.removeFromTop (40).reduced (4));
         eventList.setBounds (bottom);
     }
@@ -372,7 +409,11 @@ void MainComponent::markSelected (const juce::String& status)
     const int row = eventList.getSelectedRow();
     if (row < 0) return;
     engine.setEventStatus (row, status);
-    if (row + 1 < listModel.getNumRows()) eventList.selectRow (row + 1); // move on to the next one
+    // move on to the first event of the next moment
+    int next = row + 1;
+    const int grp = row < (int) listModel.events.size() ? listModel.events[(size_t) row].group : -1;
+    while (grp >= 0 && next < (int) listModel.events.size() && listModel.events[(size_t) next].group == grp) ++next;
+    if (next < listModel.getNumRows()) eventList.selectRow (next);
 }
 
 void MainComponent::askThenStart()
@@ -409,7 +450,6 @@ void MainComponent::askThenStart()
         s.ceilingDb = (float) sp->ceiling.slider.getValue();
         s.listenSec = sp->listenSecs.slider.getValue();
         s.maxRunMinutes = sp->maxMinutes.slider.getValue();
-        s.maxEvents = (int) sp->maxEvents.slider.getValue();
         s.notchCaptured = sp->notchToggle.getToggleState();
         s.venue = sp->venueEdit.getText();
         s.mic = sp->micNameEdit.getText();
@@ -448,6 +488,8 @@ void MainComponent::timerCallback()
     if (s.modelLoaded) d << "    Model: highest " << juce::String (s.bestProb, 2) << " at " << juce::String (s.bestProbHz, 0) << " Hz";
     detailLabel.setText (d, juce::dontSendNotification);
     messageLabel.setText (s.lastMessage, juce::dontSendNotification);
+    warningLabel.setText (s.warning, juce::dontSendNotification);
+    spectrum.setMouseCursor (s.running ? juce::MouseCursor::CrosshairCursor : juce::MouseCursor::NormalCursor);
 
     startButton.setEnabled (! s.running);
     stopButton.setEnabled (s.running);
@@ -513,7 +555,6 @@ void MainComponent::saveSettings()
     p->setValue ("ceiling", ceiling.slider.getValue());
     p->setValue ("listenSecs", listenSecs.slider.getValue());
     p->setValue ("maxMinutes", maxMinutes.slider.getValue());
-    p->setValue ("maxEvents", maxEvents.slider.getValue());
     p->setValue ("notch", notchToggle.getToggleState());
     p->setValue ("venue", venueEdit.getText());
     p->setValue ("micName", micNameEdit.getText());
@@ -530,7 +571,7 @@ void MainComponent::loadSettings()
     load (fastStepDb, "fastStepDb"); load (fastStepSec, "fastStepSec");
     if (p->containsKey ("includeAudio")) includeAudioToggle.setToggleState (p->getBoolValue ("includeAudio"), juce::dontSendNotification);
     load (backoff, "backoff"); load (ceiling, "ceiling"); load (listenSecs, "listenSecs"); load (maxMinutes, "maxMinutes");
-    load (maxEvents, "maxEvents"); load (threshold, "threshold");
+    load (threshold, "threshold");
     if (! p->containsKey ("v2Defaults"))   // first run of v2.0: the old +6 dB cap was the main reason the ramp stalled
     {
         maxGain.slider.setValue (18.0, juce::dontSendNotification);
@@ -598,7 +639,7 @@ void MainComponent::startTraining()
             juce::StringArray lines;
             lines.addLines (s);
             for (auto& l : lines)
-                if (l.contains ("threshold 0.8")) trainHeadline = l.fromFirstOccurrenceOf ("0.8: ", false, false).trim();
+                if (trainHeadline.isEmpty() && l.contains ("threshold 0.8")) trainHeadline = l.fromFirstOccurrenceOf ("0.8: ", false, false).trim();
         },
         [this, result] (bool ok) {
             refreshSessionsText();

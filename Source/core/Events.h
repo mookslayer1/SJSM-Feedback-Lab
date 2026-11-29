@@ -14,20 +14,25 @@ struct Event
 {
     double t = 0;            // seconds from the start of the recording
     float freqHz = 0;
-    std::string source;      // auto | tap | howl
+    std::string source;      // auto | tap | click | howl
     std::string status;      // pending | confirmed | rejected
     float gainDb = 0;        // app gain at the time
+    int group = -1;          // events at the same moment share a group (v3.0+)
+    std::string note;        // flags separated by ';' e.g. app_silent;mic_clipped (v3.0+)
+
+    bool hasFlag (const char* flag) const { return note.find (flag) != std::string::npos; }
+    bool isHuman() const { return source == "tap" || source == "click"; }
 };
 
 inline bool saveEvents (const std::string& path, const std::vector<Event>& ev)
 {
     std::ofstream f (path);
     if (! f) return false;
-    f << "time_s,freq_hz,source,status,gain_db\n";
-    char line[256];
+    f << "time_s,freq_hz,source,status,gain_db,group,note\n";
+    char line[512];
     for (auto& e : ev)
     {
-        std::snprintf (line, sizeof (line), "%.4f,%.2f,%s,%s,%.2f\n", e.t, e.freqHz, e.source.c_str(), e.status.c_str(), e.gainDb);
+        std::snprintf (line, sizeof (line), "%.4f,%.2f,%s,%s,%.2f,%d,%s\n", e.t, e.freqHz, e.source.c_str(), e.status.c_str(), e.gainDb, e.group, e.note.c_str());
         f << line;
     }
     return (bool) f;
@@ -42,21 +47,26 @@ inline std::vector<Event> loadEvents (const std::string& path)
     while (std::getline (f, line))
     {
         if (line.empty()) continue;
+        while (! line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
         std::stringstream ss (line);
-        std::string a, b, c, d, e;
+        std::string a, b, c, d, e, g, n;
         if (! std::getline (ss, a, ',') || ! std::getline (ss, b, ',') || ! std::getline (ss, c, ',') || ! std::getline (ss, d, ',')) continue;
         std::getline (ss, e, ',');
+        std::getline (ss, g, ',');
+        std::getline (ss, n);   // note: rest of the line
         Event x;
         try
         {
             x.t = std::stod (a);
             x.freqHz = std::stof (b);
             x.gainDb = e.empty() ? 0.0f : std::stof (e);
+            x.group = g.empty() ? -1 : std::stoi (g);
         }
         catch (...) { continue; }
         x.source = c;
         x.status = d;
-        while (! x.status.empty() && (x.status.back() == '\r' || x.status.back() == ' ')) x.status.pop_back();
+        x.note = n;
+        while (! x.status.empty() && x.status.back() == ' ') x.status.pop_back();
         ev.push_back (x);
     }
     return ev;

@@ -1,4 +1,4 @@
-# SJAM Feedback Lab v2.0
+# SJAM Feedback Lab v3.0
 
 A Mac app for recording **real feedback events** in real rooms, labelling them, and training a small AI model to recognise feedback **earlier** than fixed rules can.
 
@@ -10,7 +10,8 @@ It is completely separate from Freq'd Out. Nothing here changes the plugin. If t
 
 1. **Listen**: the PA stays muted for a few seconds while the app learns the room's normal background (fans, hum, the 820 Hz heater).
 2. **Ramp**: the app sends the mic back out to the PA and raises the gain. It climbs **fast** while nothing is building, then switches to careful **slow** steps as soon as a peak starts to rise, or when it gets close to where it last fed back.
-3. **Catch**: when feedback starts, the app logs it, backs the gain off and holds before carrying on. A built-in rule-based detector logs events automatically, and you press **Space** whenever you hear one starting.
+3. **Catch**: when feedback starts, the app logs it, backs the gain off and holds before carrying on. A built-in rule-based detector logs events automatically. You press **Space**, or **click the RTA** at the pitch you hear, whenever one is starting.
+   The run keeps going until **you press Stop**. At the cap, it waits.
 4. **Review**: afterwards you go through each event and press **Y** (yes, that was feedback) or **N** (no, it wasn't).
 5. **Train**: press **Train model** on the Run tab. It builds a model from all your sessions, tests it on sessions it hasn't seen, and loads it straight away.
 6. **Shadow**: the model watches live runs, showing what it thinks is feedback and logging its alerts. **It never changes the sound.**
@@ -22,7 +23,7 @@ It is completely separate from Freq'd Out. Nothing here changes the plugin. If t
 
 1. On GitHub, open this repo, then **Actions**, then the latest green **Build SJAM Feedback Lab** run.
 2. At the bottom, under **Artifacts**, download **SJAM-Feedback-Lab-macOS**.
-3. Unzip it. You may need to unzip twice. Drag **SJAM Feedback Lab v2.0.app** into **Applications**. You can delete v1.0: your sessions and settings are kept.
+3. Unzip it. You may need to unzip twice. Drag **SJAM Feedback Lab v3.0.app** into **Applications**. You can delete older versions: your sessions and settings are kept.
 4. The first time, **right-click the app and choose Open**, then **Open** again. The app isn't signed with an Apple developer certificate, so macOS asks once.
 5. When it asks to use the microphone, click **Allow**. If you clicked Don't Allow, go to System Settings, then Privacy & Security, then Microphone, and switch it on.
 
@@ -50,18 +51,27 @@ It is completely separate from Freq'd Out. Nothing here changes the plugin. If t
    - If the **Mic** reading stays near -120 dBFS, the wrong mic channel is selected on the Setup tab.
    - If the gain reaches the cap without feedback, raise the return fader on the desk (or the cap), then run again.
 5. **Press Space the moment you hear feedback starting.** The app backs off immediately.
-6. The run ends on its own when it reaches the event limit, the maximum gain or the maximum time. You can also press **Stop**.
+6. The run keeps going until you press **Stop**. At the gain cap it waits for you. There's a safety stop after 30 minutes, which you can change on the Setup tab.
+
+### Warnings (red line on the Run tab)
+
+- **"Feedback while the app is sending almost nothing to the PA"**: the mic is reaching the PA another way, almost always because the mic's channel is still routed to LR on the desk. Those events are marked *not app loop* and don't cut the app's gain.
+- **"The app is at +X dB but only sending about -Y dBFS"**: the app's return is too quiet to cause feedback. Raise the USB return channel's trim or fader on the desk.
+- **"Mic input is clipping"**: turn the preamp down. Events while clipping are marked *clipped* and left out of training.
+- **"At the gain cap with no feedback"**: waiting for you. Stop, or raise the cap (up to +40 dB) or the desk return level.
 
 | Key | What it does |
 |---|---|
-| **Space** | "I can hear it starting" (logs an event and backs off) |
+| **Space** | "I can hear it starting" (logs an event at the strongest rising peak, and backs off) |
+| **Click on the RTA** | Logs an event at the pitch you clicked (snaps to the nearest peak within a semitone) |
 | **Esc** | **PANIC**: instant silence, run stopped |
 | **+** / **-** | Nudge the gain up or down 1 dB (never above the cap) |
 | **Y** / **N** | Confirm or reject the selected event, then move to the next one |
 
 ### Safety built in
 
-- **Maximum gain**: a hard cap the ramp, and your nudges, can never exceed (default +18 dB).
+- **Maximum gain**: a hard cap the ramp, and your nudges, can never exceed (default +18 dB, up to +40 dB).
+- **Gain floor**: back-offs never take the gain more than 20 dB below the start gain, and events in the same moment only back off once.
 - **Back-off**: every event drops the gain by 6 dB and holds for 3 s.
 - **Howl guard**: if the output stays above the ceiling (default -10 dBFS) for 30 ms, the gain drops immediately, even if nothing else spotted the feedback.
 - **Clip**: the output is hard-limited at about -1 dBFS.
@@ -74,9 +84,12 @@ After a run, the list shows every event:
 
 - **auto**: the built-in rule-based detector flagged it.
 - **tap**: you pressed Space. The frequency shown is the app's best guess at what was rising.
+- **click**: you clicked the RTA at that pitch.
 - **howl**: the howl guard tripped.
 
 Click an event and press **Y** if it really was feedback at that pitch, or **N** if it wasn't (a singer holding a note, the heater, someone whistling). **Rejected events are valuable.** They teach the model what *isn't* feedback. Pending events are left out of training until you decide.
+
+Events logged within half a second of each other are one **moment**, for example a squeal and its distortion products. **Y** or **N** applies to the whole moment. **Confirm all pending** confirms everything you haven't decided on yet.
 
 To label an older session, use **Review a past session...** and pick its folder.
 
@@ -84,7 +97,7 @@ To label an older session, use **Review a past session...** and pick its folder.
 
 1. On the **Run** tab, press **Train model** (next to Load model).
 2. The app re-analyses every session's audio, trains, and tests the model on your **newest session(s) with feedback**, which it does not see while learning. You need **at least two sessions with confirmed feedback** for that test.
-3. Read the report. For each threshold it shows:
+3. Read the report. The first lines score the rules and the model only on events **you** marked (Space or a click), which is the fair comparison. For each threshold it shows:
    - how many feedback events the model caught
    - how much **earlier** than the logged event it warned
    - how many **false alarms** per minute. Some of these may be real near-feedback you didn't mark.
@@ -145,6 +158,7 @@ The model is small on purpose. It trains in seconds on a laptop and runs easily 
 
 ## Status
 
+- **v3.0**: click the RTA to log events, Confirm all, the run waits for Stop, gain floor and one back-off per moment, warnings for desk routing, quiet return and mic clipping, +40 dB cap, events grouped into moments, fairer training report.
 - **v2.0**: two-speed ramp (fixes the slow-or-stalled ramp in v1.0), +18 dB default cap, +/- nudge, gain log, Train button on the Run tab, Export for Claude.
 - **v1.0**: first version.
 - The engine (analysis, detector, ramp and safety, training, testing) is checked on every build against simulated mic-to-PA-to-room feedback loops. These include talking, held sung notes and a steady fan tone. See `tests/sim_test.cpp`.

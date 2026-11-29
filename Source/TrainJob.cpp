@@ -115,12 +115,15 @@ juce::File runTraining (const juce::File& sessionsDir, const juce::File& modelsD
     {
         report << "\nUnseen test sessions:\n";
         Flagger fl;
-        report << "  " << juce::String (describe ("Rule-based flagger", evaluate (first.eval, [&] (const EvalTrack& r) { return fl.looksLikeFeedback (r.x); }, nullptr, 1)));
+        report << "  Scored on the events YOU marked (Space or a click on the RTA) - the fair comparison:\n";
+        report << "    " << juce::String (describe ("Rule-based flagger", evaluate (first.eval, [&] (const EvalTrack& r) { return fl.looksLikeFeedback (r.x); }, nullptr, 1, true)));
+        report << "    " << juce::String (describe ("Model at threshold 0.8", evaluate (first.eval, [&] (const EvalTrack& r) { return m.predict (r.x) >= 0.8f; }, nullptr, kAlertFrames, true)));
+        report << "  Scored on all confirmed events (the rules logged some of these themselves):\n";
         for (float thr : { 0.5f, 0.7f, 0.8f, 0.9f })
         {
             char nm[64];
             std::snprintf (nm, sizeof nm, "Model at threshold %.1f", thr);
-            report << "  " << juce::String (describe (nm, evaluate (first.eval, [&] (const EvalTrack& r) { return m.predict (r.x) >= thr; })));
+            report << "    " << juce::String (describe (nm, evaluate (first.eval, [&] (const EvalTrack& r) { return m.predict (r.x) >= thr; })));
         }
         report << "  (A 'false alarm' is an alert with no confirmed event at that pitch nearby. Some may be real near-feedback you didn't mark.)\n";
         log (report);
@@ -203,7 +206,7 @@ bool exportForClaude (const juce::File& sessionsDir, const juce::File& modelsDir
     auto sessions = scanSessions (sessionsDir);
     juce::ZipFile::Builder zip;
     juce::String summary;
-    summary << "SJAM Feedback Lab v2.0 export, " << juce::Time::getCurrentTime().toString (true, true) << "\n"
+    summary << "SJAM Feedback Lab v3.0 export, " << juce::Time::getCurrentTime().toString (true, true) << "\n"
             << "Sessions: " << (int) sessions.size() << "   Latest model: " << (haveModel ? "yes (latest.sjm)" : "none") << "\n"
             << "Features (in event_features.csv):";
     for (int i = 0; i < kNumFeatures; ++i) summary << " " << featureName (i);
@@ -235,7 +238,9 @@ bool exportForClaude (const juce::File& sessionsDir, const juce::File& modelsDir
         summary << "\n";
         for (size_t i = 0; i < events.size(); ++i)
             summary << "    #" << (int) i << "  " << juce::String (events[i].t, 2) << " s  " << juce::String (events[i].freqHz, 0) << " Hz  "
-                    << juce::String (events[i].source) << "  " << juce::String (events[i].status) << "  gain " << juce::String (events[i].gainDb, 1) << " dB\n";
+                    << juce::String (events[i].source) << "  " << juce::String (events[i].status) << "  gain " << juce::String (events[i].gainDb, 1) << " dB"
+                    << (events[i].group >= 0 ? "  moment " + juce::String (events[i].group) : juce::String())
+                    << (events[i].note.empty() ? juce::String() : "  [" + juce::String (events[i].note) + "]") << "\n";
         summary << "\n";
 
         // per-event feature table, recomputed from the audio
