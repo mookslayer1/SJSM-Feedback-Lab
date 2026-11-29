@@ -65,7 +65,9 @@ private:
     void markSelected (const juce::String& status);
     void refreshSessionsText();
     void startTraining();
+    void startExport();
     void appendLog (const juce::String& text);
+    bool jobRunning() const;
 
     Engine engine;
     juce::ApplicationProperties props;
@@ -78,9 +80,11 @@ private:
     juce::Label micLabel { {}, "Mic channel (what the app listens to)" }, outLabel { {}, "Send the loop to" };
     juce::ComboBox micCombo, outCombo;
     LabelledSlider startGain { "Start gain", -60, 0, 0.5, -30, " dB" };
-    LabelledSlider maxGain { "Maximum gain (hard cap)", -20, 24, 0.5, 6, " dB" };
-    LabelledSlider stepDb { "Ramp step", 0.1, 2.0, 0.1, 0.5, " dB" };
-    LabelledSlider stepSec { "Step every", 0.3, 5.0, 0.1, 1.5, " s" };
+    LabelledSlider maxGain { "Maximum gain (hard cap)", -20, 30, 0.5, 18, " dB" };
+    LabelledSlider fastStepDb { "Fast step (nothing building)", 0.5, 3.0, 0.1, 1.0, " dB" };
+    LabelledSlider fastStepSec { "Fast step every", 0.2, 3.0, 0.1, 0.5, " s" };
+    LabelledSlider stepDb { "Slow step (near feedback)", 0.1, 2.0, 0.1, 0.5, " dB" };
+    LabelledSlider stepSec { "Slow step every", 0.3, 5.0, 0.1, 1.5, " s" };
     LabelledSlider backoff { "Back-off on each event", 3, 15, 0.5, 6, " dB" };
     LabelledSlider ceiling { "Howl guard (output ceiling)", -30, -3, 0.5, -10, " dBFS" };
     LabelledSlider listenSecs { "Quiet Listen step", 5, 60, 1, 10, " s" };
@@ -97,15 +101,17 @@ private:
     EventListModel listModel;
     juce::ListBox eventList { "events", &listModel };
     juce::TextButton confirmButton { "Confirm  (Y)" }, rejectButton { "Reject  (N)" }, reviewButton { "Review a past session..." };
-    juce::TextButton loadModelButton { "Load model..." };
+    juce::TextButton loadModelButton { "Load model..." }, trainButton { "Train model" };
     LabelledSlider threshold { "Model alert threshold", 0.3, 0.99, 0.01, 0.8, "" };
     juce::Label modelLabel;
     int lastEventsVersion = -1;
 
     // Train
-    juce::TextButton refreshButton { "Refresh" }, trainButton { "Train model" }, showFolderButton { "Show Sessions folder" };
+    juce::TextButton refreshButton { "Refresh" }, exportButton { "Export for Claude..." }, showFolderButton { "Show Sessions folder" };
+    juce::ToggleButton includeAudioToggle { "Include audio recordings (much bigger file)" };
+    juce::String trainHeadline;
     juce::TextEditor sessionsText, logText;
-    std::unique_ptr<juce::Thread> trainThread;
+    std::unique_ptr<juce::Thread> jobThread;
 
     std::unique_ptr<juce::FileChooser> chooser;
 

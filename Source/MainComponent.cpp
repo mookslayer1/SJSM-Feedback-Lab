@@ -9,30 +9,34 @@ const juce::Colour kBg (0xff1b1d21), kPanel (0xff24272c), kText (0xffe6e6e6), kD
 
 void noFocus (juce::Component& c) { c.setWantsKeyboardFocus (false); c.setMouseClickGrabsKeyboardFocus (false); }
 
-class TrainThread : public juce::Thread
+// Runs a long job (training, export) off the message thread. log() and done()
+// are delivered back on the message thread, and only while the window exists.
+class JobThread : public juce::Thread
 {
 public:
-    TrainThread (juce::Component::SafePointer<juce::Component> ownerIn,
-                 std::function<void (const juce::String&)> logIn, std::function<void()> doneIn)
-        : juce::Thread ("Feedback Lab training"), owner (ownerIn), logFn (std::move (logIn)), done (std::move (doneIn)) {}
+    using LogFn = std::function<void (const juce::String&)>;
+    using Job = std::function<bool (LogFn, std::function<bool()>)>;
+
+    JobThread (juce::Component::SafePointer<juce::Component> ownerIn, Job jobIn, LogFn logIn, std::function<void (bool)> doneIn)
+        : juce::Thread ("Feedback Lab job"), owner (ownerIn), job (std::move (jobIn)), logFn (std::move (logIn)), done (std::move (doneIn)) {}
 
     void run() override
     {
-        auto logFn2 = logFn;
         auto ownerCopy = owner;
-        runTraining (Engine::sessionsFolder(), Engine::modelsFolder(),
-                     [ownerCopy, logFn2] (const juce::String& s) {
-                         juce::MessageManager::callAsync ([ownerCopy, logFn2, s] { if (ownerCopy != nullptr) logFn2 (s); });
-                     },
-                     [this] { return threadShouldExit(); });
+        auto logCopy = logFn;
+        const bool ok = job ([ownerCopy, logCopy] (const juce::String& s) {
+                                 juce::MessageManager::callAsync ([ownerCopy, logCopy, s] { if (ownerCopy != nullptr) logCopy (s); });
+                             },
+                             [this] { return threadShouldExit(); });
         auto doneCopy = done;
-        juce::MessageManager::callAsync ([ownerCopy, doneCopy] { if (ownerCopy != nullptr) doneCopy(); });
+        juce::MessageManager::callAsync ([ownerCopy, doneCopy, ok] { if (ownerCopy != nullptr) doneCopy (ok); });
     }
 
 private:
     juce::Component::SafePointer<juce::Component> owner;
-    std::function<void (const juce::String&)> logFn;
-    std::function<void()> done;
+    Job job;
+    LogFn logFn;
+    std::function<void (bool)> done;
 };
 } // namespace
 
@@ -168,7 +172,7 @@ MainComponent::MainComponent()
     deviceSelector = std::make_unique<juce::AudioDeviceSelectorComponent> (engine.deviceManager, 1, 64, 1, 64, false, false, false, false);
     setupPage.addAndMakeVisible (*deviceSelector);
     for (auto* c : { (juce::Component*) &micLabel, (juce::Component*) &outLabel, (juce::Component*) &micCombo, (juce::Component*) &outCombo,
-                     (juce::Component*) &startGain, (juce::Component*) &maxGain, (juce::Component*) &stepDb, (juce::Component*) &stepSec,
+                     (juce::Component*) &startGain, (juce::Component*) &maxGain, (juce::Component*) &fastStepDb, (juce::Component*) &fastStepSec, (juce::Component*) &stepDb, (juce::Component*) &stepSec,
                      (juce::Component*) &backoff, (juce::Component*) &ceiling, (juce::Component*) &listenSecs, (juce::Component*) &maxMinutes,
                      (juce::Component*) &maxEvents, (juce::Component*) &notchToggle, (juce::Component*) &venueLabel, (juce::Component*) &micNameLabel,
                      (juce::Component*) &notesLabel, (juce::Component*) &venueEdit, (juce::Component*) &micNameEdit, (juce::Component*) &notesEdit })
@@ -186,9 +190,9 @@ MainComponent::MainComponent()
     for (auto* c : { (juce::Component*) &startButton, (juce::Component*) &stopButton, (juce::Component*) &panicButton, (juce::Component*) &markButton,
                      (juce::Component*) &stateLabel, (juce::Component*) &detailLabel, (juce::Component*) &messageLabel, (juce::Component*) &helpLabel,
                      (juce::Component*) &spectrum, (juce::Component*) &eventList, (juce::Component*) &confirmButton, (juce::Component*) &rejectButton,
-                     (juce::Component*) &reviewButton, (juce::Component*) &loadModelButton, (juce::Component*) &threshold, (juce::Component*) &modelLabel })
+                     (juce::Component*) &reviewButton, (juce::Component*) &loadModelButton, (juce::Component*) &trainButton, (juce::Component*) &threshold, (juce::Component*) &modelLabel })
         runPage.addAndMakeVisible (*c);
-    for (auto* b : { &startButton, &stopButton, &panicButton, &markButton, &confirmButton, &rejectButton, &reviewButton, &loadModelButton })
+    for (auto* b : { &startButton, &stopButton, &panicButton, &markButton, &confirmButton, &rejectButton, &reviewButton, &loadModelButton, &trainButton })
         noFocus (*b);
     startButton.setColour (juce::TextButton::buttonColourId, juce::Colour (0xff2d6a3e));
     panicButton.setColour (juce::TextButton::buttonColourId, juce::Colour (0xff8a1f1f));
@@ -199,10 +203,12 @@ MainComponent::MainComponent()
     messageLabel.setColour (juce::Label::textColourId, kDim);
     modelLabel.setColour (juce::Label::textColourId, kDim);
     helpLabel.setColour (juce::Label::textColourId, kDim);
-    helpLabel.setText ("Space = I can hear it starting   Esc = PANIC   Y / N = confirm / reject the selected event", juce::dontSendNotification);
+    helpLabel.setText ("Space = I can hear it starting   Esc = PANIC   + / - = nudge gain 1 dB   Y / N = confirm / reject the selected event", juce::dontSendNotification);
     eventList.setRowHeight (24);
     eventList.setColour (juce::ListBox::backgroundColourId, kBg);
-    modelLabel.setText ("No model loaded. Train one on the Train tab, then load it here to watch it in shadow mode.", juce::dontSendNotification);
+    modelLabel.setText ("No model yet. Review your events, then press Train model - it loads automatically when it's done.", juce::dontSendNotification);
+    trainButton.setColour (juce::TextButton::buttonColourId, juce::Colour (0xff2d6a3e));
+    trainButton.onClick = [this] { startTraining(); };
 
     startButton.onClick = [this] { askThenStart(); };
     stopButton.onClick = [this] { engine.stopRun(); };
@@ -235,11 +241,12 @@ MainComponent::MainComponent()
                               });
     };
 
-    // ---- Train page
-    for (auto* c : { (juce::Component*) &refreshButton, (juce::Component*) &trainButton, (juce::Component*) &showFolderButton,
-                     (juce::Component*) &sessionsText, (juce::Component*) &logText })
+    // ---- Train page (sessions, reports, export)
+    for (auto* c : { (juce::Component*) &refreshButton, (juce::Component*) &exportButton, (juce::Component*) &includeAudioToggle,
+                     (juce::Component*) &showFolderButton, (juce::Component*) &sessionsText, (juce::Component*) &logText })
         trainPage.addAndMakeVisible (*c);
-    for (auto* b : { &refreshButton, &trainButton, &showFolderButton }) noFocus (*b);
+    for (auto* b : { &refreshButton, &exportButton, &showFolderButton }) noFocus (*b);
+    noFocus (includeAudioToggle);
     for (auto* t : { &sessionsText, &logText })
     {
         t->setMultiLine (true);
@@ -247,10 +254,10 @@ MainComponent::MainComponent()
         t->setScrollbarsShown (true);
         t->setFont (juce::Font (juce::FontOptions (juce::Font::getDefaultMonospacedFontName(), 13.0f, juce::Font::plain)));
     }
-    trainButton.setColour (juce::TextButton::buttonColourId, juce::Colour (0xff2d6a3e));
+    exportButton.setColour (juce::TextButton::buttonColourId, juce::Colour (0xff2d4f6a));
     refreshButton.onClick = [this] { refreshSessionsText(); };
     showFolderButton.onClick = [] { Engine::sessionsFolder().createDirectory(); Engine::sessionsFolder().startAsProcess(); };
-    trainButton.onClick = [this] { startTraining(); };
+    exportButton.onClick = [this] { startExport(); };
 
     tabs.addTab ("Setup", kBg, &setupPage, false);
     tabs.addTab ("Run", kBg, &runPage, false);
@@ -268,7 +275,7 @@ MainComponent::MainComponent()
 MainComponent::~MainComponent()
 {
     stopTimer();
-    if (trainThread != nullptr) trainThread->stopThread (5000);
+    if (jobThread != nullptr) jobThread->stopThread (5000);
     saveSettings();
     engine.deviceManager.removeChangeListener (this);
     engine.deviceManager.removeAudioCallback (&engine);
@@ -293,10 +300,10 @@ void MainComponent::resized()
         outLabel.setBounds (left.removeFromTop (22));
         outCombo.setBounds (left.removeFromTop (26));
 
-        for (auto* s : { &startGain, &maxGain, &stepDb, &stepSec, &backoff, &ceiling, &listenSecs, &maxMinutes, &maxEvents })
+        for (auto* s : { &startGain, &maxGain, &fastStepDb, &fastStepSec, &stepDb, &stepSec, &backoff, &ceiling, &listenSecs, &maxMinutes, &maxEvents })
         {
-            s->setBounds (right.removeFromTop (30));
-            right.removeFromTop (4);
+            s->setBounds (right.removeFromTop (28));
+            right.removeFromTop (3);
         }
         notchToggle.setBounds (right.removeFromTop (28));
         right.removeFromTop (10);
@@ -319,8 +326,9 @@ void MainComponent::resized()
         helpLabel.setBounds (r.removeFromTop (20));
         r.removeFromTop (4);
         auto modelRow = r.removeFromBottom (30);
-        loadModelButton.setBounds (modelRow.removeFromLeft (140).reduced (2));
-        threshold.setBounds (modelRow.removeFromLeft (420).reduced (4, 2));
+        trainButton.setBounds (modelRow.removeFromLeft (130).reduced (2));
+        loadModelButton.setBounds (modelRow.removeFromLeft (130).reduced (2));
+        threshold.setBounds (modelRow.removeFromLeft (380).reduced (4, 2));
         modelLabel.setBounds (modelRow.reduced (6, 0));
         r.removeFromBottom (6);
         auto bottom = r.removeFromBottom (juce::jmax (180, r.getHeight() * 38 / 100));
@@ -336,7 +344,8 @@ void MainComponent::resized()
     {
         auto r = trainPage.getLocalBounds().reduced (12);
         auto row = r.removeFromTop (40);
-        trainButton.setBounds (row.removeFromLeft (160).reduced (2));
+        exportButton.setBounds (row.removeFromLeft (190).reduced (2));
+        includeAudioToggle.setBounds (row.removeFromLeft (320).reduced (6, 2));
         refreshButton.setBounds (row.removeFromLeft (100).reduced (2));
         showFolderButton.setBounds (row.removeFromLeft (200).reduced (2));
         r.removeFromTop (6);
@@ -350,6 +359,8 @@ bool MainComponent::keyPressed (const juce::KeyPress& key)
 {
     if (key == juce::KeyPress::escapeKey) { engine.panicNow(); return true; }
     if (key == juce::KeyPress::spaceKey) { engine.tap(); return true; }
+    if (key.getTextCharacter() == '+' || key.getTextCharacter() == '=') { engine.nudge (+1); return true; }
+    if (key.getTextCharacter() == '-' || key.getTextCharacter() == '_') { engine.nudge (-1); return true; }
     const auto c = juce::CharacterFunctions::toLowerCase (key.getTextCharacter());
     if (c == 'y') { markSelected ("confirmed"); return true; }
     if (c == 'n') { markSelected ("rejected"); return true; }
@@ -392,6 +403,8 @@ void MainComponent::askThenStart()
         s.maxDb = (float) sp->maxGain.slider.getValue();
         s.stepDb = (float) sp->stepDb.slider.getValue();
         s.stepIntervalSec = sp->stepSec.slider.getValue();
+        s.fastStepDb = (float) sp->fastStepDb.slider.getValue();
+        s.fastIntervalSec = sp->fastStepSec.slider.getValue();
         s.backoffDb = (float) sp->backoff.slider.getValue();
         s.ceilingDb = (float) sp->ceiling.slider.getValue();
         s.listenSec = sp->listenSecs.slider.getValue();
@@ -423,7 +436,10 @@ void MainComponent::timerCallback()
         if (sel >= 0 && sel < listModel.getNumRows()) eventList.selectRow (sel);
     }
 
-    stateLabel.setText (s.stateText, juce::dontSendNotification);
+    juce::String st = s.stateText;
+    if (s.running && s.targetDb > -119.0f)
+        st << "   " << juce::String (s.targetDb, 1) << " dB  (cap " << juce::String (s.maxDb, 0) << ")";
+    stateLabel.setText (st, juce::dontSendNotification);
     juce::String d;
     if (s.running)
         d << "Gain " << juce::String (s.gainDb <= -119 ? -120.0f : s.gainDb, 1) << " dB    "
@@ -437,7 +453,8 @@ void MainComponent::timerCallback()
     stopButton.setEnabled (s.running);
     markButton.setEnabled (s.running);
     reviewButton.setEnabled (! s.running);
-    trainButton.setEnabled (trainThread == nullptr || ! trainThread->isThreadRunning());
+    trainButton.setEnabled (! s.running && ! jobRunning());
+    exportButton.setEnabled (! s.running && ! jobRunning());
 
     spectrum.setData (s, listModel.events, (float) threshold.slider.getValue(), s.modelLoaded);
 
@@ -489,6 +506,9 @@ void MainComponent::saveSettings()
     p->setValue ("maxGain", maxGain.slider.getValue());
     p->setValue ("stepDb", stepDb.slider.getValue());
     p->setValue ("stepSec", stepSec.slider.getValue());
+    p->setValue ("fastStepDb", fastStepDb.slider.getValue());
+    p->setValue ("fastStepSec", fastStepSec.slider.getValue());
+    p->setValue ("includeAudio", includeAudioToggle.getToggleState());
     p->setValue ("backoff", backoff.slider.getValue());
     p->setValue ("ceiling", ceiling.slider.getValue());
     p->setValue ("listenSecs", listenSecs.slider.getValue());
@@ -507,8 +527,15 @@ void MainComponent::loadSettings()
     auto load = [p] (LabelledSlider& s, const char* key) {
         if (p->containsKey (key)) s.slider.setValue (p->getDoubleValue (key), juce::dontSendNotification); };
     load (startGain, "startGain"); load (maxGain, "maxGain"); load (stepDb, "stepDb"); load (stepSec, "stepSec");
+    load (fastStepDb, "fastStepDb"); load (fastStepSec, "fastStepSec");
+    if (p->containsKey ("includeAudio")) includeAudioToggle.setToggleState (p->getBoolValue ("includeAudio"), juce::dontSendNotification);
     load (backoff, "backoff"); load (ceiling, "ceiling"); load (listenSecs, "listenSecs"); load (maxMinutes, "maxMinutes");
     load (maxEvents, "maxEvents"); load (threshold, "threshold");
+    if (! p->containsKey ("v2Defaults"))   // first run of v2.0: the old +6 dB cap was the main reason the ramp stalled
+    {
+        maxGain.slider.setValue (18.0, juce::dontSendNotification);
+        p->setValue ("v2Defaults", true);
+    }
     if (p->containsKey ("notch")) notchToggle.setToggleState (p->getBoolValue ("notch"), juce::dontSendNotification);
     venueEdit.setText (p->getValue ("venue"), false);
     micNameEdit.setText (p->getValue ("micName"), false);
@@ -547,14 +574,65 @@ void MainComponent::appendLog (const juce::String& text)
     logText.insertTextAtCaret (text);
 }
 
+bool MainComponent::jobRunning() const
+{
+    return jobThread != nullptr && jobThread->isThreadRunning();
+}
+
 void MainComponent::startTraining()
 {
-    if (trainThread != nullptr && trainThread->isThreadRunning()) return;
-    if (engine.isRunning()) { logText.setText ("Stop the run before training.\n", false); return; }
+    if (jobRunning()) return;
+    if (engine.isRunning()) { modelLabel.setText ("Stop the run before training.", juce::dontSendNotification); return; }
     logText.setText ("", false);
+    trainHeadline.clear();
+    modelLabel.setText ("Training... (full report on the Train tab)", juce::dontSendNotification);
+    auto result = std::make_shared<juce::File>();
     juce::Component::SafePointer<juce::Component> sp (this);
-    trainThread = std::make_unique<TrainThread> (sp,
-        [this] (const juce::String& s) { appendLog (s); },
-        [this] { refreshSessionsText(); appendLog ("\nDone.\n"); });
-    trainThread->startThread();
+    jobThread = std::make_unique<JobThread> (sp,
+        [result] (JobThread::LogFn log, std::function<bool()> stop) {
+            *result = runTraining (Engine::sessionsFolder(), Engine::modelsFolder(), log, stop);
+            return *result != juce::File();
+        },
+        [this] (const juce::String& s) {
+            appendLog (s);
+            juce::StringArray lines;
+            lines.addLines (s);
+            for (auto& l : lines)
+                if (l.contains ("threshold 0.8")) trainHeadline = l.fromFirstOccurrenceOf ("0.8: ", false, false).trim();
+        },
+        [this, result] (bool ok) {
+            refreshSessionsText();
+            appendLog ("\nDone.\n");
+            juce::String err;
+            if (ok && engine.loadModel (*result, err))
+                modelLabel.setText ("Trained and loaded " + result->getFileName()
+                                    + (trainHeadline.isNotEmpty() ? " - " + trainHeadline : juce::String (" - see the Train tab for the report")),
+                                    juce::dontSendNotification);
+            else
+                modelLabel.setText ("Training didn't produce a model - see the Train tab for why.", juce::dontSendNotification);
+        });
+    jobThread->startThread();
+}
+
+void MainComponent::startExport()
+{
+    if (jobRunning() || engine.isRunning()) return;
+    const auto name = "FeedbackLab-export-" + juce::Time::getCurrentTime().formatted ("%Y-%m-%d_%H-%M") + ".zip";
+    chooser = std::make_unique<juce::FileChooser> ("Save the export", juce::File::getSpecialLocation (juce::File::userDesktopDirectory).getChildFile (name), "*.zip");
+    chooser->launchAsync (juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::canSelectFiles | juce::FileBrowserComponent::warnAboutOverwriting,
+                          [this] (const juce::FileChooser& fc) {
+        auto target = fc.getResult();
+        if (target == juce::File()) return;
+        if (! target.hasFileExtension ("zip")) target = target.withFileExtension ("zip");
+        const bool audio = includeAudioToggle.getToggleState();
+        logText.setText ("Exporting" + juce::String (audio ? " (with audio)" : "") + "...\n", false);
+        juce::Component::SafePointer<juce::Component> sp (this);
+        jobThread = std::make_unique<JobThread> (sp,
+            [target, audio] (JobThread::LogFn log, std::function<bool()> stop) {
+                return exportForClaude (Engine::sessionsFolder(), Engine::modelsFolder(), target, audio, log, stop);
+            },
+            [this] (const juce::String& s) { appendLog (s); },
+            [target] (bool ok) { if (ok) target.revealToUser(); });
+        jobThread->startThread();
+    });
 }

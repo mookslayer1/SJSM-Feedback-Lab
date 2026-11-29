@@ -287,6 +287,10 @@ void Engine::beginSessionOnAnalysisThread()
 
     alertsStream = std::make_unique<juce::FileOutputStream> (dir.getChildFile ("model_alerts.csv"));
     if (alertsStream->openedOk()) alertsStream->writeText ("time_s,freq_hz,prob,app_gain_db\n", false, false, nullptr);
+    gainStream = std::make_unique<juce::FileOutputStream> (dir.getChildFile ("gain.csv"));
+    if (gainStream->openedOk()) gainStream->writeText ("time_s,target_gain_db,actual_gain_db,state,ramp,mic_peak_dbfs,out_peak_dbfs,note\n", false, false, nullptr);
+    gainLogCounter = 0;
+    nudgeRequests.store (0);
 
     Analyzer::Config c;
     c.sampleRate = sr;
@@ -301,6 +305,8 @@ void Engine::beginSessionOnAnalysisThread()
     controller.s.maxDb = settings.maxDb;
     controller.s.stepDb = settings.stepDb;
     controller.s.stepIntervalSec = settings.stepIntervalSec;
+    controller.s.fastStepDb = settings.fastStepDb;
+    controller.s.fastIntervalSec = settings.fastIntervalSec;
     controller.s.backoffDb = settings.backoffDb;
     controller.s.holdSec = settings.holdSec;
     controller.s.maxRunSec = settings.listenSec + settings.maxRunMinutes * 60.0;
@@ -330,7 +336,7 @@ void Engine::beginSessionOnAnalysisThread()
 
     SessionInfo info;
     info["app"] = "SJAM Feedback Lab";
-    info["app_version"] = "1.0";
+    info["app_version"] = "2.0";
     info["feature_version"] = std::to_string (kFeatureVersion);
     info["sample_rate"] = fmt (sr, 0).toStdString();
     info["listen_seconds"] = fmt (settings.listenSec, 1).toStdString();
@@ -350,6 +356,7 @@ void Engine::endSessionOnAnalysisThread (const juce::String& reason)
 
     writer.reset();         // flushes and closes audio.wav
     alertsStream.reset();
+    gainStream.reset();
 
     const double sr = sampleRate.load();
     juce::File dir;
@@ -363,7 +370,7 @@ void Engine::endSessionOnAnalysisThread (const juce::String& reason)
 
     SessionInfo info;
     info["app"] = "SJAM Feedback Lab";
-    info["app_version"] = "1.0";
+    info["app_version"] = "2.0";
     info["feature_version"] = std::to_string (kFeatureVersion);
     info["sample_rate"] = fmt (sr, 0).toStdString();
     info["listen_seconds"] = fmt (settings.listenSec, 1).toStdString();
@@ -371,6 +378,8 @@ void Engine::endSessionOnAnalysisThread (const juce::String& reason)
     info["max_gain_db"] = fmt (settings.maxDb, 1).toStdString();
     info["step_db"] = fmt (settings.stepDb, 2).toStdString();
     info["step_interval_s"] = fmt (settings.stepIntervalSec, 2).toStdString();
+    info["fast_step_db"] = fmt (settings.fastStepDb, 2).toStdString();
+    info["fast_step_interval_s"] = fmt (settings.fastIntervalSec, 2).toStdString();
     info["backoff_db"] = fmt (settings.backoffDb, 1).toStdString();
     info["ceiling_db"] = fmt (settings.ceilingDb, 1).toStdString();
     info["notch_captured"] = settings.notchCaptured ? "yes" : "no";
@@ -455,9 +464,32 @@ void Engine::handleFrame (const Frame& fr)
 
     if (sessionActive)
     {
-        controller.onFrame (fr.timeSec, ev);
+        const int nd = nudgeRequests.exchange (0);
+        if (nd != 0) controller.nudge ((float) nd);
+        controller.onFrame (fr.timeSec, ev, Flagger::somethingBuilding (fr));
         safety.targetDb.store (controller.getGainDb());
         safety.outputOn.store (controller.outputActive());
+
+        // gain log, about 10 times a second (and on every event)
+        if ((++gainLogCounter % 5) == 0 || ev || nd != 0)
+        {
+            if (gainStream != nullptr && gainStream->openedOk())
+            {
+                const char* stName = "listen";
+                switch (controller.getState())
+                {
+                    case RunController::State::Ramping: stName = "ramp"; break;
+                    case RunController::State::Holding: stName = "hold"; break;
+                    case RunController::State::Done:    stName = "done"; break;
+                    default: break;
+                }
+                gainStream->writeText (fmt (fr.timeSec, 3) + "," + fmt (controller.getGainDb(), 2) + ","
+                                       + fmt (safety.currentDbOut.load(), 2) + "," + stName + ","
+                                       + (controller.isFast() ? "fast" : "slow") + ","
+                                       + fmt (inPeak.load(), 1) + "," + fmt (safety.outPeakDb.load(), 1)
+                                       + (nd != 0 ? ",nudge" : "") + "\n", false, false, nullptr);
+            }
+        }
     }
 
     // model shadow: it only watches and logs, it never changes the sound
@@ -508,7 +540,7 @@ void Engine::handleFrame (const Frame& fr)
         switch (controller.getState())
         {
             case RunController::State::Listening: st = "Listening to the room - keep it quiet (PA muted)"; break;
-            case RunController::State::Ramping:   st = "Ramping up the gain"; break;
+            case RunController::State::Ramping:   st = controller.isFast() ? "Ramping up - fast (nothing building yet)" : "Ramping up - slow (something is building)"; break;
             case RunController::State::Holding:   st = "Backed off after an event - holding"; break;
             case RunController::State::Done:      st = "Finishing"; break;
             case RunController::State::Idle:      break;
@@ -519,6 +551,9 @@ void Engine::handleFrame (const Frame& fr)
     snap.spectrum = std::move (spec);
     snap.tracks = std::move (views);
     snap.stateText = st;
+    snap.targetDb = sessionActive && controller.outputActive() ? controller.getGainDb() : -120.0f;
+    snap.maxDb = settings.maxDb;
+    snap.rampFast = controller.isFast();
     snap.elapsed = sessionActive ? controller.elapsed (fr.timeSec) : 0.0;
     snap.events = (int) events.size();
     snap.bestProb = bestP;

@@ -24,7 +24,7 @@ struct Room
     }
 };
 
-struct SimResult { std::vector<float> mic; std::vector<Event> events; int flags = 0, howls = 0; std::vector<std::pair<double,float>> gain; Room room; };
+struct SimResult { double firstEvent = -1; std::vector<float> mic; std::vector<Event> events; int flags = 0, howls = 0; std::vector<std::pair<double,float>> gain; Room room; };
 
 SimResult simulate (unsigned seed, double seconds, const Room& roomIn)
 {
@@ -35,7 +35,7 @@ SimResult simulate (unsigned seed, double seconds, const Room& roomIn)
     std::uniform_real_distribution<float> uni (0.0f, 1.0f);
 
     Analyzer::Config ac; ac.sampleRate = fs;
-    RunController rc; rc.s.listenSec = 5; rc.s.startDb = -12; rc.s.stepDb = 0.5f; rc.s.stepIntervalSec = 0.6; rc.s.maxDb = 6;
+    RunController rc; rc.s.listenSec = 5; // everything else: the app's real defaults
     rc.s.maxRunSec = seconds; rc.s.maxEvents = 1000;
     ac.baselineEndSec = rc.s.listenSec;
     Analyzer an (ac);
@@ -109,6 +109,7 @@ SimResult simulate (unsigned seed, double seconds, const Room& roomIn)
             {
                 res.events.push_back ({ fr.timeSec, f.freq, "auto", "pending", gdb });
                 ev = true; ++res.flags;
+                if (res.firstEvent < 0) res.firstEvent = fr.timeSec;
             }
             if (hc != lastHowl)
             {
@@ -122,7 +123,7 @@ SimResult simulate (unsigned seed, double seconds, const Room& roomIn)
                 safe.notchHz[(size_t) notchCount].store (res.events.back().freqHz);
                 safe.notchRequested.store (++notchCount);
             }
-            rc.onFrame (fr.timeSec, ev);
+            rc.onFrame (fr.timeSec, ev, Flagger::somethingBuilding (fr));
             res.gain.push_back ({ fr.timeSec, rc.outputActive() ? rc.getGainDb() : -120.0f });
         });
         (void) t;
@@ -182,6 +183,36 @@ int main()
         check (pk2 == 0.0f, "panic gives instant silence");
     }
 
+    // 1c) quiet room, nothing building: the ramp must actually climb, fast, to the cap
+    {
+        RunController rc;
+        rc.start (0);
+        const double hop = 1024.0 / 48000.0;
+        double tAt0 = -1, tAtMax = -1;
+        for (double t = 0; t < 120; t += hop)
+        {
+            rc.onFrame (t, false, false);
+            if (tAt0 < 0 && rc.getGainDb() >= 0.0f) tAt0 = t;
+            if (tAtMax < 0 && rc.getGainDb() >= rc.s.maxDb) tAtMax = t;
+        }
+        std::printf ("     quiet room ramp: start %.0f dB, reaches 0 dB after %.1f s, cap %+.0f dB after %.1f s (incl. %.0f s Listen)\n",
+                     rc.s.startDb, tAt0, rc.s.maxDb, tAtMax, rc.s.listenSec);
+        check (tAt0 > 0 && tAt0 < rc.s.listenSec + 20.0, "quiet-room ramp gets to 0 dB within 20 s of Listen ending");
+        check (tAtMax > 0 && tAtMax < rc.s.listenSec + 30.0, "quiet-room ramp reaches the gain cap within 30 s");
+
+        // near feedback -> slow steps
+        RunController r2; r2.start (0);
+        for (double t = 0; t < 11; t += hop) r2.onFrame (t, false, false);
+        float g0 = r2.getGainDb();
+        for (double t = 11; t < 14; t += hop) r2.onFrame (t, false, true);
+        check (! r2.isFast() && r2.getGainDb() - g0 <= 1.01f, "ramp slows to small steps when something is building");
+        float before = r2.getGainDb();
+        r2.nudge (+1.0f);
+        float up = r2.getGainDb();
+        r2.nudge (+100.0f);
+        check (std::fabs (up - before - 1.0f) < 1e-4f && r2.getGainDb() <= r2.s.maxDb + 1e-4f, "manual nudge moves 1 dB and can never pass the cap");
+    }
+
     // 2) closed-loop sessions
     std::vector<SimResult> sims;
     for (unsigned s = 0; s < 5; ++s)
@@ -198,6 +229,8 @@ int main()
         for (auto v : sims.back().mic) pk = std::max (pk, std::fabs (v));
         check (pk < 2.5f, "mic level stays bounded (safety + back-off keep the loop under control)");
         check (conf >= 3, "session produced real feedback events to learn from");
+        std::printf ("     first feedback event after %.1f s\n", sims.back().firstEvent);
+        check (sims.back().firstEvent > 0 && sims.back().firstEvent < 40.0, "real defaults reach feedback quickly (under 40 s)");
     }
 
     // 3) train on 4 sessions, test on the 5th (never seen)

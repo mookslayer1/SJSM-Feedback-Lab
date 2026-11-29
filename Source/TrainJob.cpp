@@ -155,3 +155,190 @@ juce::File runTraining (const juce::File& sessionsDir, const juce::File& modelsD
     log ("\nSaved: " + file.getFullPathName() + "\n(also saved as latest.sjm). Load it on the Run tab to watch it in shadow mode.\n");
     return file;
 }
+
+// ---------------------------------------------------------------------------
+// Export for Claude
+
+static juce::String gainSummary (const juce::File& gainCsv)
+{
+    if (! gainCsv.existsAsFile()) return "no gain log (recorded before v2.0)";
+    juce::StringArray lines;
+    gainCsv.readLines (lines);
+    double firstRamp = -1, maxGain = -200, lastT = 0;
+    int fast = 0, slow = 0, nudges = 0;
+    for (int i = 1; i < lines.size(); ++i)
+    {
+        juce::StringArray c;
+        c.addTokens (lines[i], ",", "");
+        if (c.size() < 5) continue;
+        const double t = c[0].getDoubleValue(), g = c[1].getDoubleValue();
+        lastT = t;
+        if (c[3] == "ramp" || c[3] == "hold")
+        {
+            if (firstRamp < 0) firstRamp = t;
+            maxGain = juce::jmax (maxGain, g);
+            (c[4] == "fast" ? fast : slow)++;
+        }
+        if (c.size() > 7 && c[7] == "nudge") ++nudges;
+    }
+    if (firstRamp < 0) return "the ramp never started (run ended during Listen?)";
+    return "ramp started at " + juce::String (firstRamp, 1) + " s, highest gain " + juce::String (maxGain, 1)
+         + " dB, " + juce::String (fast + slow > 0 ? 100.0 * fast / (fast + slow) : 0.0, 0) + "% of ramp time in fast mode, "
+         + juce::String (nudges) + " manual nudges, log ends at " + juce::String (lastT, 1) + " s";
+}
+
+bool exportForClaude (const juce::File& sessionsDir, const juce::File& modelsDir, const juce::File& zipOut,
+                      bool includeAudio,
+                      std::function<void (const juce::String&)> log,
+                      std::function<bool()> shouldStop)
+{
+    const auto stamp = juce::Time::getCurrentTime().formatted ("%Y-%m-%d_%H-%M-%S");
+    auto tmp = juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile ("FeedbackLabExport_" + stamp);
+    tmp.createDirectory();
+
+    Model model;
+    std::string merr;
+    const bool haveModel = model.load (modelsDir.getChildFile ("latest.sjm").getFullPathName().toStdString(), merr);
+
+    auto sessions = scanSessions (sessionsDir);
+    juce::ZipFile::Builder zip;
+    juce::String summary;
+    summary << "SJAM Feedback Lab v2.0 export, " << juce::Time::getCurrentTime().toString (true, true) << "\n"
+            << "Sessions: " << (int) sessions.size() << "   Latest model: " << (haveModel ? "yes (latest.sjm)" : "none") << "\n"
+            << "Features (in event_features.csv):";
+    for (int i = 0; i < kNumFeatures; ++i) summary << " " << featureName (i);
+    summary << "\n\n";
+
+    int nSessions = 0;
+    for (auto& s : sessions)
+    {
+        if (shouldStop()) { tmp.deleteRecursively(); return false; }
+        const auto name = s.dir.getFileName();
+        log ("  " + name + " ... ");
+        summary << "=== " << name << " ===\n";
+        if (! s.usable) { summary << "  (skipped: " << s.note << ")\n\n"; log ("skipped\n"); continue; }
+
+        auto info = loadInfo (s.dir.getChildFile ("session.txt").getFullPathName().toStdString());
+        for (const char* k : { "venue", "mic", "device", "mic_channel", "duration_s", "end_reason", "start_gain_db", "max_gain_db",
+                               "fast_step_db", "fast_step_interval_s", "step_db", "step_interval_s", "backoff_db", "ceiling_db",
+                               "notch_captured", "dropped_samples", "notes" })
+            if (info.count (k) && ! info[k].empty()) summary << "  " << k << ": " << juce::String (info[k]) << "\n";
+        summary << "  gain: " << gainSummary (s.dir.getChildFile ("gain.csv")) << "\n";
+
+        auto events = loadEvents (s.dir.getChildFile ("events.csv").getFullPathName().toStdString());
+        std::map<std::string, int> bySource, byStatus;
+        for (auto& e : events) { bySource[e.source]++; byStatus[e.status]++; }
+        summary << "  events: " << (int) events.size();
+        for (auto& [k, v] : bySource) summary << "  " << juce::String (k) << "=" << v;
+        summary << "  |";
+        for (auto& [k, v] : byStatus) summary << "  " << juce::String (k) << "=" << v;
+        summary << "\n";
+        for (size_t i = 0; i < events.size(); ++i)
+            summary << "    #" << (int) i << "  " << juce::String (events[i].t, 2) << " s  " << juce::String (events[i].freqHz, 0) << " Hz  "
+                    << juce::String (events[i].source) << "  " << juce::String (events[i].status) << "  gain " << juce::String (events[i].gainDb, 1) << " dB\n";
+        summary << "\n";
+
+        // per-event feature table, recomputed from the audio
+        auto sesTmp = tmp.getChildFile (name);
+        sesTmp.createDirectory();
+        auto featFile = sesTmp.getChildFile ("event_features.csv");
+        {
+            juce::FileOutputStream out (featFile);
+            juce::String header = "event,event_time_s,event_freq_hz,source,status,rel_time_s,track_freq_hz";
+            for (int i = 0; i < kNumFeatures; ++i) header << "," << featureName (i);
+            header << ",model_prob\n";
+            out.writeText (header, false, false, nullptr);
+
+            juce::AudioFormatManager fm;
+            fm.registerBasicFormats();
+            std::unique_ptr<juce::AudioFormatReader> reader (fm.createReaderFor (s.dir.getChildFile ("audio.wav")));
+            if (reader != nullptr && ! events.empty())
+            {
+                const double listen = info.count ("listen_seconds") ? juce::String (info["listen_seconds"]).getDoubleValue() : 10.0;
+                Analyzer::Config c;
+                c.sampleRate = reader->sampleRate;
+                c.baselineEndSec = listen;
+                Analyzer an (c);
+                const int chunk = 65536;
+                juce::AudioBuffer<float> buf (1, chunk);
+                for (juce::int64 pos = 0; pos < reader->lengthInSamples; pos += chunk)
+                {
+                    if (shouldStop()) { tmp.deleteRecursively(); return false; }
+                    const int n = (int) juce::jmin ((juce::int64) chunk, reader->lengthInSamples - pos);
+                    buf.clear();
+                    reader->read (&buf, 0, n, pos, true, false);
+                    an.push (buf.getReadPointer (0), n, [&] (const Frame& fr) {
+                        for (size_t ei = 0; ei < events.size(); ++ei)
+                        {
+                            const auto& e = events[ei];
+                            const double rel = fr.timeSec - e.t;
+                            if (rel < -2.0 || rel > 1.0) continue;
+                            const TrackFeatures* best = nullptr;
+                            float bestC = Labeler::kMatchCents;
+                            for (auto& tf : fr.tracks)
+                            {
+                                const float cts = centsBetween (tf.freqHz, e.freqHz);
+                                if (cts < bestC) { bestC = cts; best = &tf; }
+                            }
+                            if (best == nullptr) continue;
+                            juce::String row;
+                            row << (int) ei << "," << juce::String (e.t, 3) << "," << juce::String (e.freqHz, 1) << ","
+                                << juce::String (e.source) << "," << juce::String (e.status) << "," << juce::String (rel, 3) << ","
+                                << juce::String (best->freqHz, 1);
+                            for (int k = 0; k < kNumFeatures; ++k) row << "," << juce::String (best->f[(size_t) k], 2);
+                            row << "," << (haveModel ? juce::String (model.predict (best->f), 3) : juce::String());
+                            row << "\n";
+                            out.writeText (row, false, false, nullptr);
+                        }
+                    });
+                }
+            }
+        }
+
+        zip.addFile (featFile, 9, name + "/event_features.csv");
+        for (const char* f : { "session.txt", "events.csv", "model_alerts.csv", "gain.csv" })
+            if (s.dir.getChildFile (f).existsAsFile()) zip.addFile (s.dir.getChildFile (f), 9, name + "/" + f);
+        if (includeAudio && s.dir.getChildFile ("audio.wav").existsAsFile())
+            zip.addFile (s.dir.getChildFile ("audio.wav"), 3, name + "/audio.wav");
+        ++nSessions;
+        log ("ok\n");
+    }
+
+    // training reports + the latest model
+    auto reports = modelsDir.findChildFiles (juce::File::findFiles, false, "*_report.txt");
+    std::sort (reports.begin(), reports.end(), [] (const juce::File& a, const juce::File& b) { return a.getFileName() < b.getFileName(); });
+    for (auto& r : reports) zip.addFile (r, 9, "models/" + r.getFileName());
+    if (! reports.isEmpty())
+        summary << "=== Latest training report (" << reports.getLast().getFileName() << ") ===\n" << reports.getLast().loadFileAsString() << "\n";
+    if (modelsDir.getChildFile ("latest.sjm").existsAsFile()) zip.addFile (modelsDir.getChildFile ("latest.sjm"), 9, "models/latest.sjm");
+
+    auto summaryFile = tmp.getChildFile ("summary.txt");
+    summaryFile.replaceWithText (summary);
+    zip.addFile (summaryFile, 9, "summary.txt");
+
+    auto readme = tmp.getChildFile ("README.txt");
+    readme.replaceWithText (
+        "SJAM Feedback Lab export\n\n"
+        "summary.txt                 every session's settings, gain behaviour and events, plus the latest training report\n"
+        "<session>/session.txt       settings and notes for the run\n"
+        "<session>/events.csv        time_s, freq_hz, source (auto/tap/howl), status (pending/confirmed/rejected), gain_db\n"
+        "<session>/gain.csv          the gain ramp ~10x a second: target and actual gain, state, fast/slow, mic and output peaks\n"
+        "<session>/model_alerts.csv  what the model flagged in shadow mode\n"
+        "<session>/event_features.csv  the 11 measurements of the peak nearest each event, every ~21 ms from 2 s before to 1 s after,\n"
+        "                            recomputed from the audio, with the latest model's probability\n"
+        "<session>/audio.wav         the mic recording (only if 'Include audio' was ticked)\n"
+        "models/                     training reports and latest.sjm\n");
+    zip.addFile (readme, 9, "README.txt");
+
+    zipOut.deleteFile();
+    bool ok = false;
+    {
+        juce::FileOutputStream out (zipOut);
+        ok = out.openedOk() && zip.writeToStream (out, nullptr);
+    }
+    tmp.deleteRecursively();
+    if (! ok) { log ("Could not write " + zipOut.getFullPathName() + "\n"); zipOut.deleteFile(); return false; }
+    log ("\nExported " + juce::String (nSessions) + " sessions to " + zipOut.getFullPathName() + " ("
+         + juce::File::descriptionOfSizeInBytes (zipOut.getSize()) + ").\nAttach that file in the Claude chat.\n");
+    return true;
+}

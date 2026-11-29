@@ -16,8 +16,8 @@ class Engine : public juce::AudioIODeviceCallback,
 public:
     struct RunSettings
     {
-        float startDb = -30.0f, maxDb = 12.0f, stepDb = 0.5f, backoffDb = 6.0f, ceilingDb = -10.0f;
-        double stepIntervalSec = 1.5, listenSec = 10.0, holdSec = 3.0, maxRunMinutes = 10.0;
+        float startDb = -30.0f, maxDb = 18.0f, stepDb = 0.5f, fastStepDb = 1.0f, backoffDb = 6.0f, ceilingDb = -10.0f;
+        double stepIntervalSec = 1.5, fastIntervalSec = 0.5, listenSec = 10.0, holdSec = 3.0, maxRunMinutes = 10.0;
         int maxEvents = 30;
         bool notchCaptured = true;
         juce::String venue, mic, notes, deviceName, micName;
@@ -30,6 +30,8 @@ public:
         std::vector<float> spectrum;   // dB, kSpecPoints log-spaced points 30 Hz - 20 kHz
         std::vector<TrackView> tracks;
         juce::String stateText = "Idle";
+        float targetDb = -120, maxDb = 18;
+        bool rampFast = false;
         float gainDb = -120, inPeakDb = -120, outPeakDb = -120;
         double elapsed = 0;
         int events = 0;
@@ -54,6 +56,7 @@ public:
     void stopRun();
     void panicNow();
     void tap();
+    void nudge (int dB) { if (running.load()) nudgeRequests.fetch_add (dB); }
     bool isRunning() const { return running.load(); }
 
     Snapshot getSnapshot();
@@ -102,6 +105,7 @@ private:
     // requests from the UI
     std::atomic<bool> startRequested { false }, stopRequested { false }, running { false };
     std::atomic<int> tapRequests { 0 };
+    std::atomic<int> nudgeRequests { 0 };
     RunSettings pendingSettings;   // guarded by lock
 
     // analysis-thread state
@@ -110,7 +114,8 @@ private:
     sjam::RunController controller;
     sjam::AlertGate gate;
     std::unique_ptr<juce::AudioFormatWriter> writer;
-    std::unique_ptr<juce::FileOutputStream> alertsStream;
+    std::unique_ptr<juce::FileOutputStream> alertsStream, gainStream;
+    int gainLogCounter = 0;
     RunSettings settings;
     int lastHowlCount = 0, notchCount = 0, tapsHandled = 0;
     bool sessionActive = false;

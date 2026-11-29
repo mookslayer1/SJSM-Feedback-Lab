@@ -1,4 +1,4 @@
-# SJAM Feedback Lab v1.0
+# SJAM Feedback Lab v2.0
 
 A Mac app for recording **real feedback events** in real rooms, labelling them, and training a small AI model to recognise feedback **earlier** than fixed rules can.
 
@@ -9,19 +9,20 @@ It is completely separate from Freq'd Out. Nothing here changes the plugin. If t
 ## What it does
 
 1. **Listen**: the PA stays muted for a few seconds while the app learns the room's normal background (fans, hum, the 820 Hz heater).
-2. **Ramp**: the app sends the mic back out to the PA and raises the gain in small steps, the way you'd ring out a system.
+2. **Ramp**: the app sends the mic back out to the PA and raises the gain. It climbs **fast** while nothing is building, then switches to careful **slow** steps as soon as a peak starts to rise, or when it gets close to where it last fed back.
 3. **Catch**: when feedback starts, the app logs it, backs the gain off and holds before carrying on. A built-in rule-based detector logs events automatically, and you press **Space** whenever you hear one starting.
 4. **Review**: afterwards you go through each event and press **Y** (yes, that was feedback) or **N** (no, it wasn't).
-5. **Train**: the Train tab builds a model from all your sessions and tests it on sessions it hasn't seen.
-6. **Shadow**: load the model and it watches live runs, showing what it thinks is feedback and logging its alerts. **It never changes the sound.**
+5. **Train**: press **Train model** on the Run tab. It builds a model from all your sessions, tests it on sessions it hasn't seen, and loads it straight away.
+6. **Shadow**: the model watches live runs, showing what it thinks is feedback and logging its alerts. **It never changes the sound.**
+7. **Export**: on the Train tab, **Export for Claude...** saves one .zip you can attach in a Claude chat for analysis.
 
 ---
 
 ## 1. Get the app
 
 1. On GitHub, open this repo, then **Actions**, then the latest green **Build SJAM Feedback Lab** run.
-2. At the bottom, under **Artifacts**, download **SJAM-Feedback-Lab-v1.0-macOS**.
-3. Unzip it. You may need to unzip twice. Drag **SJAM Feedback Lab v1.0.app** into **Applications**.
+2. At the bottom, under **Artifacts**, download **SJAM-Feedback-Lab-macOS**.
+3. Unzip it. You may need to unzip twice. Drag **SJAM Feedback Lab v2.0.app** into **Applications**. You can delete v1.0: your sessions and settings are kept.
 4. The first time, **right-click the app and choose Open**, then **Open** again. The app isn't signed with an Apple developer certificate, so macOS asks once.
 5. When it asks to use the microphone, click **Allow**. If you clicked Don't Allow, go to System Settings, then Privacy & Security, then Microphone, and switch it on.
 
@@ -45,7 +46,9 @@ It is completely separate from Freq'd Out. Nothing here changes the plugin. If t
 1. Fill in **Venue**, **Microphone** and any **Notes** on the Setup tab. These are saved with the recording.
 2. Go to **Run** and press **Listen + Run**. Read the checklist and press **Run**.
 3. **Keep the room quiet** for the Listen step (10 s by default). The PA stays muted during it.
-4. The gain starts rising. Watch the spectrum: dots are the peaks being tracked, and vertical lines are logged events.
+4. The gain starts rising. The top line shows the current gain, the cap, and whether the ramp is **fast** or **slow**. In a quiet room it should reach 0 dB about 15 s after Listen ends. Watch the spectrum: dots are the peaks being tracked, and vertical lines are logged events.
+   - If the **Mic** reading stays near -120 dBFS, the wrong mic channel is selected on the Setup tab.
+   - If the gain reaches the cap without feedback, raise the return fader on the desk (or the cap), then run again.
 5. **Press Space the moment you hear feedback starting.** The app backs off immediately.
 6. The run ends on its own when it reaches the event limit, the maximum gain or the maximum time. You can also press **Stop**.
 
@@ -53,11 +56,12 @@ It is completely separate from Freq'd Out. Nothing here changes the plugin. If t
 |---|---|
 | **Space** | "I can hear it starting" (logs an event and backs off) |
 | **Esc** | **PANIC**: instant silence, run stopped |
+| **+** / **-** | Nudge the gain up or down 1 dB (never above the cap) |
 | **Y** / **N** | Confirm or reject the selected event, then move to the next one |
 
 ### Safety built in
 
-- **Maximum gain**: a hard cap the ramp can never exceed (default +6 dB).
+- **Maximum gain**: a hard cap the ramp, and your nudges, can never exceed (default +18 dB).
 - **Back-off**: every event drops the gain by 6 dB and holds for 3 s.
 - **Howl guard**: if the output stays above the ceiling (default -10 dBFS) for 30 ms, the gain drops immediately, even if nothing else spotted the feedback.
 - **Clip**: the output is hard-limited at about -1 dBFS.
@@ -78,13 +82,24 @@ To label an older session, use **Review a past session...** and pick its folder.
 
 ## 5. Train
 
-1. Go to the **Train** tab and press **Train model**.
+1. On the **Run** tab, press **Train model** (next to Load model).
 2. The app re-analyses every session's audio, trains, and tests the model on your **newest session(s) with feedback**, which it does not see while learning. You need **at least two sessions with confirmed feedback** for that test.
 3. Read the report. For each threshold it shows:
    - how many feedback events the model caught
    - how much **earlier** than the logged event it warned
    - how many **false alarms** per minute. Some of these may be real near-feedback you didn't mark.
-4. The model is saved in `Models/` and also as `latest.sjm`, which loads automatically the next time the app opens.
+4. The model loads straight into shadow mode, and the line beside the button shows its score at threshold 0.8. The full report is on the **Train** tab. The model is saved in `Models/` and also as `latest.sjm`, which loads automatically the next time the app opens.
+
+## 5b. Export for Claude
+
+On the **Train** tab, press **Export for Claude...** and choose where to save it (the Desktop by default). Then attach the .zip in a Claude chat. It contains:
+
+- `summary.txt`: every session's settings, how the gain ramp behaved, every event, and the latest training report
+- each session's `events.csv`, `session.txt`, `gain.csv` and `model_alerts.csv`
+- `event_features.csv`: the 11 measurements of the peak at each event, every ~21 ms from 2 s before to 1 s after, recomputed from the audio, with the model's opinion
+- the training reports
+
+Recordings are left out unless you tick **Include audio recordings**. They make the file much bigger, so only tick it if I ask for them.
 
 ## 6. Shadow mode
 
@@ -102,6 +117,7 @@ The model only watches. It never changes the sound.
     audio.wav           the mic, 24-bit mono (the permanent record)
     events.csv          every event with your confirm/reject decision
     session.txt         settings, venue, mic, notes, why the run ended
+    gain.csv            the gain ramp about 10 times a second (v2.0+)
     model_alerts.csv    what the model flagged (shadow mode)
   Models/
     model_<date>.sjm    trained models
@@ -129,6 +145,7 @@ The model is small on purpose. It trains in seconds on a laptop and runs easily 
 
 ## Status
 
-- **v1.0** has not yet been used on a real PA.
+- **v2.0**: two-speed ramp (fixes the slow-or-stalled ramp in v1.0), +18 dB default cap, +/- nudge, gain log, Train button on the Run tab, Export for Claude.
+- **v1.0**: first version.
 - The engine (analysis, detector, ramp and safety, training, testing) is checked on every build against simulated mic-to-PA-to-room feedback loops. These include talking, held sung notes and a steady fan tone. See `tests/sim_test.cpp`.
 - Version naming follows the Freq'd Out rule: a small change adds 0.1, a substantial change or something new goes up a whole number.

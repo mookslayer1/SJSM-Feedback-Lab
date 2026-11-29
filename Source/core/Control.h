@@ -42,6 +42,18 @@ public:
         return growing || ringing;
     }
 
+    // Looser test used only to slow the ramp down: a tonal peak is rising.
+    static bool somethingBuilding (const Frame& fr)
+    {
+        for (auto& tf : fr.tracks)
+        {
+            const auto& f = tf.f;
+            if (f[2] >= 10.0f && f[4] >= 1.5f && f[3] >= 0.0f && f[8] <= -12.0f && f[9] >= 8.0f && f[6] <= 25.0f && f[7] >= 0.15f)
+                return true;
+        }
+        return false;
+    }
+
     bool check (const Frame& fr, Flag& out)
     {
         const TrackFeatures* best = nullptr;
@@ -89,6 +101,10 @@ private:
 // ---------------------------------------------------------------------------
 // RunController: Listen -> Ramp -> (event: back off, hold) -> Ramp ... -> Done.
 // Called from the analysis thread once per frame. Produces a target gain.
+//
+// v2.0: two-speed ramp. While nothing in the room is building it climbs FAST;
+// as soon as a peak starts to build (or the gain gets within `slowZoneDb` of the
+// level where the last event happened) it switches to the careful SLOW steps.
 class RunController
 {
 public:
@@ -98,9 +114,12 @@ public:
     {
         double listenSec = 10.0;
         float startDb = -30.0f;
-        float maxDb = 12.0f;
-        float stepDb = 0.5f;
+        float maxDb = 18.0f;
+        float stepDb = 0.5f;            // slow step (near feedback)
         double stepIntervalSec = 1.5;
+        float fastStepDb = 1.0f;        // fast step (nothing building)
+        double fastIntervalSec = 0.5;
+        float slowZoneDb = 6.0f;        // go slow within this of the last event's gain
         float backoffDb = 6.0f;
         double holdSec = 3.0;
         double maxRunSec = 600.0;
@@ -116,6 +135,9 @@ public:
         t0 = t;
         gainDb = s.startDb;
         events = 0;
+        lastEventGain = 1e9f;
+        fast = true;
+        atMaxSince = -1;
         endReason.clear();
     }
 
@@ -125,8 +147,16 @@ public:
         state = State::Done;
     }
 
-    // Returns true while sound should be passed (false = muted).
-    void onFrame (double t, bool eventHappened)
+    // Manual nudge (+/- keys). Never above the hard cap.
+    void nudge (float db)
+    {
+        if (state != State::Ramping && state != State::Holding) return;
+        gainDb = std::clamp (gainDb + db, -80.0f, s.maxDb);
+        atMaxSince = -1;
+    }
+
+    // nearFeedback: something in the spectrum is starting to build (see Flagger::somethingBuilding)
+    void onFrame (double t, bool eventHappened, bool nearFeedback = false)
     {
         switch (state)
         {
@@ -146,6 +176,7 @@ public:
         if (eventHappened)
         {
             ++events;
+            lastEventGain = gainDb;
             gainDb -= s.backoffDb;
             state = State::Holding;
             holdUntil = t + s.holdSec;
@@ -166,15 +197,20 @@ public:
             return;
         }
         atMaxSince = -1;
-        if (t - lastStep >= s.stepIntervalSec)
+
+        fast = ! nearFeedback && gainDb < lastEventGain - s.slowZoneDb;
+        const double interval = fast ? s.fastIntervalSec : s.stepIntervalSec;
+        const float step = fast ? s.fastStepDb : s.stepDb;
+        if (t - lastStep >= interval)
         {
-            gainDb = std::min (s.maxDb, gainDb + s.stepDb);
+            gainDb = std::min (s.maxDb, gainDb + step);
             lastStep = t;
         }
     }
 
     State getState() const { return state; }
     bool outputActive() const { return state == State::Ramping || state == State::Holding; }
+    bool isFast() const { return fast; }
     float getGainDb() const { return gainDb; }
     int eventCount() const { return events; }
     const std::string& getEndReason() const { return endReason; }
@@ -183,7 +219,8 @@ public:
 private:
     State state = State::Idle;
     double t0 = 0, lastStep = 0, holdUntil = 0, atMaxSince = -1;
-    float gainDb = -30.0f;
+    float gainDb = -30.0f, lastEventGain = 1e9f;
+    bool fast = true;
     int events = 0;
     std::string endReason;
 };

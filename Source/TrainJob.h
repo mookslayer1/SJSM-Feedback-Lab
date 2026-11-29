@@ -22,3 +22,12 @@ std::vector<SessionSummary> scanSessions (const juce::File& sessionsDir);
 juce::File runTraining (const juce::File& sessionsDir, const juce::File& modelsDir,
                         std::function<void (const juce::String&)> log,
                         std::function<bool()> shouldStop);
+
+// "Export for Claude": one .zip with everything needed to analyse the recordings
+// without the app - summary, events, settings, gain logs, model alerts, training
+// reports, and a per-event feature table computed from the audio.
+// includeAudio adds the WAV recordings (large).
+bool exportForClaude (const juce::File& sessionsDir, const juce::File& modelsDir, const juce::File& zipOut,
+                      bool includeAudio,
+                      std::function<void (const juce::String&)> log,
+                      std::function<bool()> shouldStop);
