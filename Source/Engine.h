@@ -20,6 +20,8 @@ public:
         float startDb = -30.0f, maxDb = 18.0f, stepDb = 0.5f, fastStepDb = 1.0f, backoffDb = 6.0f, ceilingDb = -10.0f;
         double stepIntervalSec = 1.5, fastIntervalSec = 0.5, listenSec = 10.0, holdSec = 3.0, maxRunMinutes = 30.0;
         bool notchCaptured = true;
+        bool freqdOutMode = false;     // v4.0: run the loop through the hosted Freq'd Out plugin
+        float loopGainDb = 0.0f;       // v4.0: fixed Lab gain after Freq'd Out (it pushes its own test gain)
         juce::String venue, mic, notes, deviceName, micName;
     };
 
@@ -42,6 +44,7 @@ public:
     };
 
     static constexpr int kSpecPoints = 400;
+    static constexpr double kFreqdOutListenSec = 5.0;   // Freq'd Out's own Listen at the start of its run
     static constexpr float kSpecLoHz = 30.0f, kSpecHiHz = 20000.0f;
 
     Engine();
@@ -74,6 +77,15 @@ public:
     bool loadModel (const juce::File& f, juce::String& error);
     void setModelThreshold (float t) { modelThreshold.store (t); }
 
+    // ---- v4.0: Freq'd Out hosted inside the Lab
+    bool loadPlugin (const juce::File& vst3, juce::String& error);   // message thread, not during a run
+    void unloadPlugin();                                             // message thread; delete its editor first
+    juce::AudioPluginInstance* getPlugin() { return plugin.get(); }
+    juce::String getPluginName() const { return pluginName; }
+    juce::File getPluginFile() const { return pluginFile; }
+    static juce::File findFreqdOut();          // newest "Freqd Out Multi*.vst3" in the usual VST3 folders
+    static juce::File mergedFolder() { return labFolder().getChildFile ("Merged Freqd Out runs"); }
+
     static juce::File labFolder();
     static juce::File sessionsFolder() { return labFolder().getChildFile ("Sessions"); }
     static juce::File modelsFolder() { return labFolder().getChildFile ("Models"); }
@@ -92,6 +104,8 @@ private:
     void addEvent (const sjam::Event& e);
     void saveEventsLocked();
     void message (const juce::String& m);
+    int mergeFreqdOutRuns (const juce::File& labDir, juce::int64 startMs, juce::int64 endMs, juce::String& note);
+    void processPlugin (const float* mic, float* loopOut, int numSamples);
 
     // audio -> analysis FIFO
     static constexpr int kFifoSize = 1 << 19;
@@ -105,6 +119,19 @@ private:
     std::atomic<long long> sessionSamples { 0 };   // samples analysed in the current session
 
     sjam::SafetyStage safety;
+
+    // hosted plugin (v4.0). The audio thread only TRIES the lock, so loading never blocks audio.
+    std::unique_ptr<juce::AudioPluginInstance> plugin;
+    juce::SpinLock pluginLock;
+    juce::AudioBuffer<float> pluginBuf;
+    juce::MidiBuffer pluginMidi;
+    std::vector<float> monoPlug;
+    int pluginBlock = 512;
+    double pluginRate = 48000.0;
+    juce::String pluginName;
+    juce::File pluginFile;
+    std::atomic<bool> fdModeActive { false };   // the loop goes through the plugin
+    juce::int64 sessionStartMs = 0;
 
     // requests from the UI
     std::atomic<bool> startRequested { false }, stopRequested { false }, running { false };

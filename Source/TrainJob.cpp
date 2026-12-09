@@ -206,7 +206,7 @@ bool exportForClaude (const juce::File& sessionsDir, const juce::File& modelsDir
     auto sessions = scanSessions (sessionsDir);
     juce::ZipFile::Builder zip;
     juce::String summary;
-    summary << "SJAM Feedback Lab v3.0 export, " << juce::Time::getCurrentTime().toString (true, true) << "\n"
+    summary << "SJAM Feedback Lab v4.0 export, " << juce::Time::getCurrentTime().toString (true, true) << "\n"
             << "Sessions: " << (int) sessions.size() << "   Latest model: " << (haveModel ? "yes (latest.sjm)" : "none") << "\n"
             << "Features (in event_features.csv):";
     for (int i = 0; i < kNumFeatures; ++i) summary << " " << featureName (i);

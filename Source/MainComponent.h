@@ -71,13 +71,17 @@ private:
     void startTraining();
     void startExport();
     void appendLog (const juce::String& text);
+    void loadFreqdOut (const juce::File& vst3, bool quiet);
+    void showPluginEditor();
+    void closePluginEditor();
+    void savePluginState();
     bool jobRunning() const;
 
     Engine engine;
     juce::ApplicationProperties props;
 
     juce::TabbedComponent tabs { juce::TabbedButtonBar::TabsAtTop };
-    juce::Component setupPage, runPage, trainPage;
+    juce::Component setupPage, runPage, trainPage, fdPage;
 
     // Setup
     std::unique_ptr<juce::AudioDeviceSelectorComponent> deviceSelector;
@@ -115,6 +119,15 @@ private:
     juce::String trainHeadline;
     juce::TextEditor sessionsText, logText;
     std::unique_ptr<juce::Thread> jobThread;
+
+    // Freq'd Out (v4.0): the real plugin, hosted in the loop
+    juce::TextButton fdLoadButton { "Load Freq'd Out" }, fdChooseButton { "Choose plugin file..." };
+    juce::TextButton fdStartButton { "Open the loop + record" }, fdStopButton { "Stop" }, fdPanicButton { "PANIC" }, fdMarkButton { "Mark feedback  (Space)" };
+    juce::ToggleButton fdModeToggle { "Run the Lab through Freq'd Out (it does the ring-out; the Lab records, and you mark what you hear)" };
+    LabelledSlider loopGain { "Lab gain after Freq'd Out", -20, 6, 0.5, 0, " dB" };
+    juce::Label fdStatusLabel, fdStateLabel, fdHelpLabel;
+    juce::Viewport fdViewport;
+    std::unique_ptr<juce::AudioProcessorEditor> pluginEditor;
 
     std::unique_ptr<juce::FileChooser> chooser;
 

@@ -16,6 +16,7 @@ Engine::~Engine()
     deviceManager.removeAudioCallback (this);
     stopRequested.store (true);
     stopThread (3000);
+    unloadPlugin();
 }
 
 juce::File Engine::labFolder()
@@ -31,8 +32,21 @@ void Engine::audioDeviceAboutToStart (juce::AudioIODevice* device)
     const int bs = juce::jmax (device->getCurrentBufferSizeSamples(), 4096);
     monoIn.assign ((size_t) bs * 2, 0.0f);
     monoOut.assign ((size_t) bs * 2, 0.0f);
+    monoPlug.assign ((size_t) bs * 2, 0.0f);
     sampleRate.store (sr);
     safety.prepare (sr);
+
+    {
+        const juce::SpinLock::ScopedLockType pl (pluginLock);
+        pluginRate = sr;
+        pluginBlock = juce::jmax (64, device->getCurrentBufferSizeSamples());
+        pluginBuf.setSize (juce::jmax (2, pluginBuf.getNumChannels()), pluginBlock, false, true, false);
+        if (plugin != nullptr)
+        {
+            plugin->releaseResources();
+            plugin->prepareToPlay (pluginRate, pluginBlock);
+        }
+    }
     if (running.load()) stopRequested.store (true); // the device changed under a run: stop safely
 }
 
@@ -77,8 +91,22 @@ void Engine::audioDeviceIOCallbackWithContext (const float* const* in, int numIn
         droppedSamples.fetch_add (numSamples);
     }
 
+    // v4.0: the hosted Freq'd Out always hears the mic (so its display is live). Its output only
+    // goes to the PA in Freq'd Out mode; if it isn't there in that mode, nothing goes out.
+    const float* loopIn = x;
+    if (numSamples <= (int) monoPlug.size())
+    {
+        processPlugin (x, monoPlug.data(), numSamples);
+        if (fdModeActive.load()) loopIn = monoPlug.data();
+    }
+    else if (fdModeActive.load())
+    {
+        clearOut();
+        return;
+    }
+
     // the loop back to the PA (muted unless a run is in its ramp stage)
-    safety.process (x, monoOut.data(), numSamples);
+    safety.process (loopIn, monoOut.data(), numSamples);
 
     const int oc = outChannel.load();
     for (int ch = 0; ch < numOut; ++ch)
@@ -87,6 +115,113 @@ void Engine::audioDeviceIOCallbackWithContext (const float* const* in, int numIn
         if (oc < 0 || ch == oc) juce::FloatVectorOperations::copy (out[ch], monoOut.data(), numSamples);
         else juce::FloatVectorOperations::clear (out[ch], numSamples);
     }
+}
+
+// v4.0: run the mic through the hosted plugin. loopOut gets the plugin's mono output, or
+// silence if the plugin is missing or busy being loaded.
+void Engine::processPlugin (const float* mic, float* loopOut, int numSamples)
+{
+    const juce::SpinLock::ScopedTryLockType pl (pluginLock);
+    if (! pl.isLocked() || plugin == nullptr || pluginBuf.getNumChannels() < 1)
+    {
+        juce::FloatVectorOperations::clear (loopOut, numSamples);
+        return;
+    }
+
+    const int nch = pluginBuf.getNumChannels();
+    for (int done = 0; done < numSamples;)
+    {
+        const int n = juce::jmin (pluginBlock, numSamples - done, pluginBuf.getNumSamples());
+        juce::AudioBuffer<float> view (pluginBuf.getArrayOfWritePointers(), nch, n);
+        view.clear();
+        // the mic on both sides, so the plugin's (L + R) / 2 is exactly the mic
+        for (int ch = 0; ch < juce::jmin (2, nch); ++ch)
+            juce::FloatVectorOperations::copy (view.getWritePointer (ch), mic + done, n);
+        pluginMidi.clear();
+        plugin->processBlock (view, pluginMidi);
+
+        const float* l = view.getReadPointer (0);
+        const float* r = nch > 1 ? view.getReadPointer (1) : l;
+        for (int i = 0; i < n; ++i)
+            loopOut[done + i] = 0.5f * (l[i] + r[i]);
+        done += n;
+    }
+}
+
+juce::File Engine::findFreqdOut()
+{
+    juce::Array<juce::File> found;
+    for (auto dir : { juce::File ("/Library/Audio/Plug-Ins/VST3"),
+                      juce::File::getSpecialLocation (juce::File::userHomeDirectory).getChildFile ("Library/Audio/Plug-Ins/VST3") })
+        if (dir.isDirectory())
+            found.addArray (dir.findChildFiles (juce::File::findFilesAndDirectories, false, "Freqd Out Multi*.vst3"));
+
+    juce::File best;
+    for (auto& f : found)
+        if (best == juce::File() || f.getLastModificationTime() > best.getLastModificationTime())
+            best = f;
+    return best;
+}
+
+bool Engine::loadPlugin (const juce::File& vst3, juce::String& error)
+{
+    if (running.load()) { error = "Stop the run before loading a plugin."; return false; }
+    if (! vst3.exists()) { error = "Plugin not found: " + vst3.getFullPathName(); return false; }
+
+    juce::VST3PluginFormat format;
+    juce::OwnedArray<juce::PluginDescription> types;
+    format.findAllTypesForFile (types, vst3.getFullPathName());
+    if (types.isEmpty()) { error = "That file isn't a VST3 plugin this Mac can open: " + vst3.getFileName(); return false; }
+
+    double sr = 48000.0;
+    int bs = 512;
+    if (auto* dev = deviceManager.getCurrentAudioDevice())
+    {
+        sr = dev->getCurrentSampleRate();
+        bs = juce::jmax (64, dev->getCurrentBufferSizeSamples());
+    }
+
+    juce::AudioPluginFormatManager fm;
+    fm.addFormat (new juce::VST3PluginFormat());
+    juce::String err;
+    auto inst = fm.createPluginInstance (*types[0], sr, bs, err);
+    if (inst == nullptr) { error = "Could not open " + vst3.getFileName() + ": " + err; return false; }
+
+    juce::AudioProcessor::BusesLayout stereo;
+    stereo.inputBuses.add (juce::AudioChannelSet::stereo());
+    stereo.outputBuses.add (juce::AudioChannelSet::stereo());
+    if (! inst->setBusesLayout (stereo))
+        inst->enableAllBuses();
+    inst->prepareToPlay (sr, bs);
+
+    const int chans = juce::jmax (2, inst->getTotalNumInputChannels(), inst->getTotalNumOutputChannels());
+
+    std::unique_ptr<juce::AudioPluginInstance> old;
+    {
+        const juce::SpinLock::ScopedLockType pl (pluginLock);
+        pluginBuf.setSize (chans, bs, false, true, false);
+        pluginBlock = bs;
+        pluginRate = sr;
+        old = std::move (plugin);
+        plugin = std::move (inst);
+    }
+    if (old != nullptr) old->releaseResources();   // destroyed here, outside the lock
+
+    pluginName = plugin->getName();
+    pluginFile = vst3;
+    message ("Loaded " + pluginName);
+    return true;
+}
+
+void Engine::unloadPlugin()
+{
+    std::unique_ptr<juce::AudioPluginInstance> old;
+    {
+        const juce::SpinLock::ScopedLockType pl (pluginLock);
+        old = std::move (plugin);
+    }
+    if (old != nullptr) old->releaseResources();
+    pluginName.clear();
 }
 
 // ---------------------------------------------------------------------------
@@ -263,8 +398,21 @@ void Engine::beginSessionOnAnalysisThread()
         settings = pendingSettings;
     }
     const double sr = sampleRate.load();
+    const bool fd = settings.freqdOutMode;
+    if (fd)
+    {
+        if (plugin == nullptr)
+        {
+            message ("Freq'd Out mode is on but no plugin is loaded - load it on the Freq'd Out tab.");
+            running.store (false);
+            return;
+        }
+        settings.notchCaptured = false;     // Freq'd Out does the notching
+    }
+    const double listenForAnalysis = fd ? kFreqdOutListenSec : settings.listenSec;
 
-    auto dir = sessionsFolder().getChildFile (juce::Time::getCurrentTime().formatted ("%Y-%m-%d_%H-%M-%S"));
+    sessionStartMs = juce::Time::currentTimeMillis();
+    auto dir = sessionsFolder().getChildFile (juce::Time::getCurrentTime().formatted ("%Y-%m-%d_%H-%M-%S") + (fd ? "_LabFreqdOut" : ""));
     if (! dir.createDirectory())
     {
         message ("Could not create the session folder: " + dir.getFullPathName());
@@ -309,7 +457,7 @@ void Engine::beginSessionOnAnalysisThread()
 
     Analyzer::Config c;
     c.sampleRate = sr;
-    c.baselineEndSec = settings.listenSec;
+    c.baselineEndSec = listenForAnalysis;
     analyzer = std::make_unique<Analyzer> (c);
     flagger.reset();
     gate = AlertGate();
@@ -325,7 +473,17 @@ void Engine::beginSessionOnAnalysisThread()
     controller.s.backoffDb = settings.backoffDb;
     controller.s.holdSec = settings.holdSec;
     controller.s.maxRunSec = settings.listenSec + settings.maxRunMinutes * 60.0;
+    controller.s.fixedGain = fd;
+    if (fd)
+    {
+        // the loop opens straight away: Freq'd Out does its own Listen with the PA live
+        controller.s.listenSec = 0.0;
+        controller.s.startDb = settings.loopGainDb;
+        controller.s.maxDb = settings.loopGainDb + 12.0f;
+        controller.s.maxRunSec = settings.maxRunMinutes * 60.0;
+    }
     controller.start (0.0);
+    fdModeActive.store (fd);
 
     safety.notchRequested.store (0);
     safety.clearNotches.store (true);
@@ -350,10 +508,11 @@ void Engine::beginSessionOnAnalysisThread()
 
     SessionInfo info;
     info["app"] = "SJAM Feedback Lab";
-    info["app_version"] = "3.0";
+    info["app_version"] = "4.0";
     info["feature_version"] = std::to_string (kFeatureVersion);
     info["sample_rate"] = fmt (sr, 0).toStdString();
-    info["listen_seconds"] = fmt (settings.listenSec, 1).toStdString();
+    info["listen_seconds"] = fmt (listenForAnalysis, 1).toStdString();
+    info["mode"] = fd ? "Freq'd Out" : "Lab ramp";
     info["started"] = juce::Time::getCurrentTime().toString (true, true).toStdString();
     info["end_reason"] = "running (or the app closed unexpectedly)";
     saveInfo (dir.getChildFile ("session.txt").getFullPathName().toStdString(), info);
@@ -371,6 +530,7 @@ void Engine::endSessionOnAnalysisThread (const juce::String& reason)
     writer.reset();         // flushes and closes audio.wav
     alertsStream.reset();
     gainStream.reset();
+    const bool fd = fdModeActive.exchange (false);
 
     const double sr = sampleRate.load();
     juce::File dir;
@@ -382,12 +542,30 @@ void Engine::endSessionOnAnalysisThread (const juce::String& reason)
         nEvents = (int) events.size();
     }
 
+    // v4.0: pull in what Freq'd Out recorded during this run (its notches, lined up to this recording)
+    int merged = 0;
+    juce::String mergeNote;
+    if (fd && dir.isDirectory())
+    {
+        merged = mergeFreqdOutRuns (dir, sessionStartMs, juce::Time::currentTimeMillis(), mergeNote);
+        std::lock_guard<std::mutex> g (lock);
+        nEvents = (int) events.size();
+    }
+
     SessionInfo info;
     info["app"] = "SJAM Feedback Lab";
-    info["app_version"] = "3.0";
+    info["app_version"] = "4.0";
     info["feature_version"] = std::to_string (kFeatureVersion);
     info["sample_rate"] = fmt (sr, 0).toStdString();
-    info["listen_seconds"] = fmt (settings.listenSec, 1).toStdString();
+    info["listen_seconds"] = fmt (fd ? kFreqdOutListenSec : settings.listenSec, 1).toStdString();
+    info["mode"] = fd ? "Freq'd Out" : "Lab ramp";
+    if (fd)
+    {
+        info["plugin"] = pluginName.toStdString();
+        info["loop_gain_db"] = fmt (settings.loopGainDb, 1).toStdString();
+        info["freqdout_events_added"] = std::to_string (merged);
+        if (mergeNote.isNotEmpty()) info["freqdout_merge"] = mergeNote.toStdString();
+    }
     info["start_gain_db"] = fmt (settings.startDb, 1).toStdString();
     info["max_gain_db"] = fmt (settings.maxDb, 1).toStdString();
     info["step_db"] = fmt (settings.stepDb, 2).toStdString();
@@ -416,7 +594,126 @@ void Engine::endSessionOnAnalysisThread (const juce::String& reason)
     c.sampleRate = sr;
     analyzer = std::make_unique<Analyzer> (c);
 
-    message ("Run ended (" + reason + "). " + juce::String (nEvents) + " events saved - review them below.");
+    message ("Run ended (" + reason + "). " + juce::String (nEvents) + " events saved - review them below."
+             + (mergeNote.isNotEmpty() ? "  " + mergeNote : juce::String()));
+}
+
+// v4.0: Freq'd Out writes its own session for each of its runs. Find the ones made during this Lab
+// run, line them up with this recording sample-for-sample (the plugin recorded the same mic), add
+// their notch events here, and move their folders out of Sessions so training doesn't count them twice.
+int Engine::mergeFreqdOutRuns (const juce::File& labDir, juce::int64 startMs, juce::int64 endMs, juce::String& note)
+{
+    juce::AudioFormatManager fm;
+    fm.registerBasicFormats();
+    std::unique_ptr<juce::AudioFormatReader> lab (fm.createReaderFor (labDir.getChildFile ("audio.wav")));
+    if (lab == nullptr) { note = "Could not read this run's audio, so Freq'd Out's events were not added."; return 0; }
+
+    const double sr = lab->sampleRate;
+    const juce::int64 labLen = lab->lengthInSamples;
+    constexpr int W = 4096;
+
+    std::vector<Event> added;
+    int runs = 0, approx = 0, stillRunning = 0;
+
+    for (auto& d : sessionsFolder().findChildFiles (juce::File::findDirectories, false, "*_FreqdOut*"))
+    {
+        if (d == labDir || d.getFileName().contains ("_LabFreqdOut")) continue;
+        const auto created = d.getCreationTime().toMilliseconds();
+        if (created < startMs - 2000 || created > endMs + 2000) continue;
+
+        auto info = loadInfo (d.getChildFile ("session.txt").getFullPathName().toStdString());
+        if (info["end_reason"].rfind ("running", 0) == 0) { ++stillRunning; continue; }
+
+        std::unique_ptr<juce::AudioFormatReader> pr (fm.createReaderFor (d.getChildFile ("audio.wav")));
+        if (pr == nullptr || pr->lengthInSamples < W) continue;
+
+        // where the plugin's recording should start in ours, from the folder's creation time
+        const double guess = (double) (created - startMs) / 1000.0 * sr;
+        double offsetSamples = guess;
+        bool aligned = false;
+
+        // reference: the loudest W-sample window in the plugin's first 10 s
+        juce::AudioBuffer<float> pb (1, W);
+        juce::int64 refPos = 0;
+        float refEnergy = -1.0f;
+        for (juce::int64 pos = 0; pos + W <= juce::jmin<juce::int64> (pr->lengthInSamples, (juce::int64) (10.0 * sr)); pos += W)
+        {
+            pr->read (&pb, 0, W, pos, true, false);
+            const float e = pb.getRMSLevel (0, 0, W);
+            if (e > refEnergy) { refEnergy = e; refPos = pos; }
+        }
+        pr->read (&pb, 0, W, refPos, true, false);
+        const float* p = pb.getReadPointer (0);
+
+        if (refEnergy > 1.0e-5f)
+        {
+            const juce::int64 span = (juce::int64) (3.0 * sr);
+            const juce::int64 from = juce::jmax<juce::int64> (0, (juce::int64) guess + refPos - span);
+            const juce::int64 to = juce::jmin<juce::int64> (labLen - W, (juce::int64) guess + refPos + span);
+            if (to > from)
+            {
+                const int len = (int) (to - from) + W;
+                juce::AudioBuffer<float> lb (1, len);
+                lab->read (&lb, 0, len, from, true, false);
+                const float* l = lb.getReadPointer (0);
+                double best = 1e30;
+                int bestK = -1;
+                for (int k = 0; k + W <= len; ++k)
+                {
+                    double err = 0;
+                    for (int i = 0; i < W && err < best; ++i) err += std::abs (l[k + i] - p[i]);
+                    if (err < best) { best = err; bestK = k; }
+                }
+                if (bestK >= 0 && best / W < 1.0e-4)
+                {
+                    offsetSamples = (double) (from + bestK - refPos);
+                    aligned = true;
+                }
+            }
+        }
+        if (! aligned) ++approx;
+
+        for (auto e : loadEvents (d.getChildFile ("events.csv").getFullPathName().toStdString()))
+        {
+            e.t += offsetSamples / sr;
+            e.status = "pending";
+            e.group = -1;
+            if (! aligned) e.note += e.note.empty() ? "time_approx" : ";time_approx";
+            added.push_back (e);
+        }
+        ++runs;
+
+        mergedFolder().createDirectory();
+        auto dest = mergedFolder().getChildFile (d.getFileName());
+        if (! dest.exists()) d.moveFileTo (dest);
+    }
+
+    if (! added.empty())
+    {
+        std::lock_guard<std::mutex> g (lock);
+        int maxGroup = -1;
+        for (auto& e : events) maxGroup = juce::jmax (maxGroup, e.group);
+        for (auto& e : added)
+        {
+            // same moment as something you marked (within half a second): share its group, so Y/N covers both
+            for (auto& x : events)
+                if (x.group >= 0 && std::abs (x.t - e.t) <= 0.5) { e.group = x.group; break; }
+            if (e.group < 0) e.group = ++maxGroup;
+            events.push_back (e);
+        }
+        std::stable_sort (events.begin(), events.end(), [] (const Event& a, const Event& b) { return a.t < b.t; });
+        saveEventsLocked();
+        eventsVersion.fetch_add (1);
+    }
+
+    if (runs > 0)
+        note = "Added " + juce::String ((int) added.size()) + " Freq'd Out events from " + juce::String (runs) + " of its runs"
+             + (approx > 0 ? " (" + juce::String (approx) + " lined up by clock only, marked time_approx)" : juce::String()) + ".";
+    if (stillRunning > 0)
+        note << (note.isEmpty() ? "" : " ") << "Freq'd Out was still running, so that run stays as its own session - stop it before the Lab next time.";
+    if (runs == 0 && stillRunning == 0)
+        note = "Freq'd Out didn't record a run during this one - press Start in Freq'd Out while the Lab is running.";
+    return (int) added.size();
 }
 
 float Engine::recentOutMax (double now, double window) const
@@ -667,6 +964,9 @@ void Engine::handleFrame (const Frame& fr)
             case RunController::State::Idle:      break;
         }
     }
+
+    if (sessionActive && fdModeActive.load())
+        st = "Freq'd Out mode - loop open at " + juce::String (controller.getGainDb(), 1) + " dB. Freq'd Out runs the ring-out; Space / click when you hear it";
 
     std::lock_guard<std::mutex> g (lock);
     snap.spectrum = std::move (spec);

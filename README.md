@@ -1,8 +1,8 @@
-# SJAM Feedback Lab v3.0
+# SJAM Feedback Lab v4.0
 
 A Mac app for recording **real feedback events** in real rooms, labelling them, and training a small AI model to recognise feedback **earlier** than fixed rules can.
 
-It is completely separate from Freq'd Out. Nothing here changes the plugin. If the research ends up pointing somewhere new, your recordings are still usable, because the model is always retrained from the audio itself.
+Nothing here changes the Freq'd Out plugin's behaviour. Since v4.0 the Lab can also **host the real Freq'd Out** in its loop (see the Freq'd Out tab), and Freq'd Out Multi v6.1+ quietly saves each of its own ring-outs into the Lab's Sessions folder. If the research ends up pointing somewhere new, your recordings are still usable, because the model is always retrained from the audio itself.
 
 ---
 
@@ -23,7 +23,7 @@ It is completely separate from Freq'd Out. Nothing here changes the plugin. If t
 
 1. On GitHub, open this repo, then **Actions**, then the latest green **Build SJAM Feedback Lab** run.
 2. At the bottom, under **Artifacts**, download **SJAM-Feedback-Lab-macOS**.
-3. Unzip it. You may need to unzip twice. Drag **SJAM Feedback Lab v3.0.app** into **Applications**. You can delete older versions: your sessions and settings are kept.
+3. Unzip it. You may need to unzip twice. Drag **SJAM Feedback Lab v4.0.app** into **Applications**. You can delete older versions: your sessions and settings are kept.
 4. The first time, **right-click the app and choose Open**, then **Open** again. The app isn't signed with an Apple developer certificate, so macOS asks once.
 5. When it asks to use the microphone, click **Allow**. If you clicked Don't Allow, go to System Settings, then Privacy & Security, then Microphone, and switch it on.
 
@@ -77,6 +77,22 @@ It is completely separate from Freq'd Out. Nothing here changes the plugin. If t
 - **Clip**: the output is hard-limited at about -1 dBFS.
 - **Panic**: Esc or the red button gives silence on the next audio block.
 - **Notch each captured frequency** (on by default): once a frequency has fed back, a notch goes on it so the *next* problem frequency can show itself. Without this, the same frequency would keep coming back.
+
+## 3b. Freq'd Out tab (v4.0)
+
+Runs the real Freq'd Out plugin inside the Lab's loop, so one recording holds both what **you** heard and what **Freq'd Out** did.
+
+1. Install Freq'd Out Multi (v6.1 or later), then press **Load Freq'd Out** (it finds the newest one in `/Library/Audio/Plug-Ins/VST3`), or **Choose plugin file...**. Its own screen appears below. The Lab remembers it, and its settings, next time.
+2. Press **Open the loop + record**. The loop goes mic -> Freq'd Out -> Lab gain (0 dB by default) -> PA, straight away. The Lab doesn't ramp or back off in this mode; Freq'd Out pushes its own test gain. The howl guard, clip and PANIC still work.
+3. Press **Start** in Freq'd Out. Keep the room quiet for its 5 s Listen.
+4. Press **Mark feedback** (or Space, or click the RTA on the Run tab) whenever you hear feedback starting.
+5. When Freq'd Out says it's done, press **Stop** here.
+
+When the run stops, the Lab finds the session Freq'd Out wrote during it, lines it up with the Lab's recording sample-for-sample (both recorded the same mic), and adds Freq'd Out's notch events (source **freqdout**) to this session. An event within half a second of one you marked joins your moment, so one Y/N covers both. Freq'd Out's own folder then moves to `Merged Freqd Out runs`, so training doesn't count that audio twice.
+
+Sessions Freq'd Out records on its own, for example in SuperRack, also show up in Sessions (folders ending `_FreqdOut`). Review them like any other session: their events are the moments Freq'd Out placed or deepened a notch.
+
+> Stop Freq'd Out before you press Stop in the Lab. A Freq'd Out run that is still going stays as its own session.
 
 ## 4. Review the events
 
@@ -157,6 +173,8 @@ A small neural network (11 inputs, 16 hidden units, 1 output) learns which combi
 The model is small on purpose. It trains in seconds on a laptop and runs easily in real time, so it could be dropped into a plugin later if you decide to.
 
 ## Status
+
+- **v4.0**: Freq'd Out tab: hosts the real Freq'd Out VST3 in the loop, fixed-gain mode while it runs the ring-out, its notch events merged into the Lab session and lined up sample-for-sample; Freq'd Out's background sessions (v6.1+) appear in Sessions.
 
 - **v3.0**: click the RTA to log events, Confirm all, the run waits for Stop, gain floor and one back-off per moment, warnings for desk routing, quiet return and mic clipping, +40 dB cap, events grouped into moments, fairer training report.
 - **v2.0**: two-speed ramp (fixes the slow-or-stalled ramp in v1.0), +18 dB default cap, +/- nudge, gain log, Train button on the Run tab, Export for Claude.

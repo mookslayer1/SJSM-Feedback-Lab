@@ -125,6 +125,7 @@ public:
         double minBackoffGapSec = 1.0;   // v3.0: at most one back-off per second while holding
         double holdSec = 3.0;
         double maxRunSec = 1800.0;       // safety backstop only; normally you press Stop
+        bool fixedGain = false;          // v4.0 Freq'd Out mode: hold startDb, no ramp, no back-off
     };
 
     Settings s;
@@ -177,6 +178,15 @@ public:
         }
 
         if (t - t0 > s.maxRunSec) { stop ("Reached the maximum run time"); return; }
+
+        if (s.fixedGain)
+        {
+            // Freq'd Out does the ring-out itself: the Lab just holds the loop open and logs.
+            if (eventHappened) ++events;
+            state = State::Ramping;
+            fast = false;
+            return;
+        }
 
         if (eventHappened)
         {

@@ -294,12 +294,59 @@ MainComponent::MainComponent()
     showFolderButton.onClick = [] { Engine::sessionsFolder().createDirectory(); Engine::sessionsFolder().startAsProcess(); };
     exportButton.onClick = [this] { startExport(); };
 
+    // ---- Freq'd Out page (v4.0)
+    for (auto* c : { (juce::Component*) &fdLoadButton, (juce::Component*) &fdChooseButton, (juce::Component*) &fdStatusLabel,
+                     (juce::Component*) &fdModeToggle, (juce::Component*) &loopGain, (juce::Component*) &fdStartButton,
+                     (juce::Component*) &fdStopButton, (juce::Component*) &fdMarkButton, (juce::Component*) &fdPanicButton,
+                     (juce::Component*) &fdStateLabel, (juce::Component*) &fdHelpLabel, (juce::Component*) &fdViewport })
+        fdPage.addAndMakeVisible (*c);
+    for (auto* b : { &fdLoadButton, &fdChooseButton, &fdStartButton, &fdStopButton, &fdMarkButton, &fdPanicButton })
+        noFocus (*b);
+    noFocus (fdModeToggle);
+    fdStartButton.setColour (juce::TextButton::buttonColourId, juce::Colour (0xff2d6a3e));
+    fdPanicButton.setColour (juce::TextButton::buttonColourId, juce::Colour (0xff8a1f1f));
+    fdMarkButton.setColour (juce::TextButton::buttonColourId, juce::Colour (0xff6a5a1f));
+    fdStatusLabel.setColour (juce::Label::textColourId, kDim);
+    fdStateLabel.setColour (juce::Label::textColourId, kText);
+    fdStateLabel.setFont (juce::Font (juce::FontOptions (16.0f, juce::Font::bold)));
+    fdHelpLabel.setColour (juce::Label::textColourId, kDim);
+    fdHelpLabel.setText ("1. Open the loop + record   2. Press Start in Freq'd Out below   3. Mark feedback when you hear it start   4. When Freq'd Out says it's done, press Stop here",
+                         juce::dontSendNotification);
+    fdStatusLabel.setText ("Freq'd Out isn't loaded yet.", juce::dontSendNotification);
+    fdViewport.setScrollBarsShown (true, true);
+    fdLoadButton.onClick = [this] {
+        auto f = Engine::findFreqdOut();
+        if (f == juce::File())
+            fdStatusLabel.setText ("Couldn't find Freq'd Out Multi in /Library/Audio/Plug-Ins/VST3 - install it, or use Choose plugin file.", juce::dontSendNotification);
+        else
+            loadFreqdOut (f, false);
+    };
+    fdChooseButton.onClick = [this] {
+        chooser = std::make_unique<juce::FileChooser> ("Choose the Freq'd Out VST3", juce::File ("/Library/Audio/Plug-Ins/VST3"), "*.vst3");
+        chooser->launchAsync (juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles | juce::FileBrowserComponent::canSelectDirectories,
+                              [this] (const juce::FileChooser& fc) {
+                                  auto f = fc.getResult();
+                                  if (f.exists()) loadFreqdOut (f, false);
+                              });
+    };
+    fdModeToggle.onClick = [this] { saveSettings(); };
+    fdStartButton.onClick = [this] { fdModeToggle.setToggleState (true, juce::dontSendNotification); askThenStart(); };
+    fdStopButton.onClick = [this] { engine.stopRun(); };
+    fdPanicButton.onClick = [this] { engine.panicNow(); };
+    fdMarkButton.onClick = [this] { engine.tap(); };
+
     tabs.addTab ("Setup", kBg, &setupPage, false);
     tabs.addTab ("Run", kBg, &runPage, false);
+    tabs.addTab ("Freq'd Out", kBg, &fdPage, false);
     tabs.addTab ("Train", kBg, &trainPage, false);
     addAndMakeVisible (tabs);
 
     loadSettings();
+    {
+        auto saved = juce::File (props.getUserSettings()->getValue ("fdPlugin"));
+        if (saved.getFullPathName().isNotEmpty() && saved.exists())
+            loadFreqdOut (saved, true);
+    }
     refreshChannelLists();
     refreshSessionsText();
 
@@ -312,6 +359,9 @@ MainComponent::~MainComponent()
     stopTimer();
     if (jobThread != nullptr) jobThread->stopThread (5000);
     saveSettings();
+    savePluginState();
+    closePluginEditor();
+    engine.unloadPlugin();
     engine.deviceManager.removeChangeListener (this);
     engine.deviceManager.removeAudioCallback (&engine);
 }
@@ -377,6 +427,27 @@ void MainComponent::resized()
         eventList.setBounds (bottom);
     }
 
+    // Freq'd Out
+    {
+        auto r = fdPage.getLocalBounds().reduced (12);
+        auto row1 = r.removeFromTop (36);
+        fdLoadButton.setBounds (row1.removeFromLeft (160).reduced (2));
+        fdChooseButton.setBounds (row1.removeFromLeft (180).reduced (2));
+        fdStatusLabel.setBounds (row1.reduced (8, 0));
+        auto row2 = r.removeFromTop (32);
+        loopGain.setBounds (row2.removeFromRight (380).reduced (4, 2));
+        fdModeToggle.setBounds (row2.reduced (2));
+        auto row3 = r.removeFromTop (42);
+        fdStartButton.setBounds (row3.removeFromLeft (190).reduced (2));
+        fdStopButton.setBounds (row3.removeFromLeft (100).reduced (2));
+        fdMarkButton.setBounds (row3.removeFromLeft (200).reduced (2));
+        fdPanicButton.setBounds (row3.removeFromRight (140).reduced (2));
+        fdStateLabel.setBounds (row3.reduced (8, 0));
+        fdHelpLabel.setBounds (r.removeFromTop (22));
+        r.removeFromTop (4);
+        fdViewport.setBounds (r);
+    }
+
     // Train
     {
         auto r = trainPage.getLocalBounds().reduced (12);
@@ -425,7 +496,28 @@ void MainComponent::askThenStart()
         tabs.setCurrentTabIndex (0);
         return;
     }
-    auto opts = juce::MessageBoxOptions()
+    const bool fd = fdModeToggle.getToggleState();
+    if (fd && engine.getPlugin() == nullptr)
+    {
+        messageLabel.setText ("Freq'd Out mode is on but the plugin isn't loaded - load it on the Freq'd Out tab.", juce::dontSendNotification);
+        fdStatusLabel.setText ("Load Freq'd Out first.", juce::dontSendNotification);
+        tabs.setCurrentTabIndex (2);
+        return;
+    }
+    auto opts = fd ? juce::MessageBoxOptions()
+                    .withIconType (juce::MessageBoxIconType::WarningIcon)
+                    .withTitle ("Before Freq'd Out takes control of the loop")
+                    .withMessage ("The Lab will open the loop straight away: mic -> Freq'd Out -> Lab gain ("
+                                  + juce::String (loopGain.slider.getValue(), 1) + " dB) -> PA, and start recording.\n\n"
+                                  "Then press Start in Freq'd Out. It does its own Listen, noise burst, ring-out and verify, pushing its own test gain.\n\n"
+                                  "- PA fader / amp at a level you'd be happy to hear a howl at\n"
+                                  "- The mic's own channel muted to LR on the desk\n"
+                                  "- Hearing protection for anyone in the room\n"
+                                  "- The Lab's howl guard and PANIC still work\n"
+                                  "- Keep the room quiet for Freq'd Out's first 5 s")
+                    .withButton ("Open the loop")
+                    .withButton ("Cancel")
+                  : juce::MessageBoxOptions()
                     .withIconType (juce::MessageBoxIconType::WarningIcon)
                     .withTitle ("Before the app takes control of the loop")
                     .withMessage ("The app will feed the mic back to the PA and turn it up until it feeds back.\n\n"
@@ -451,6 +543,8 @@ void MainComponent::askThenStart()
         s.listenSec = sp->listenSecs.slider.getValue();
         s.maxRunMinutes = sp->maxMinutes.slider.getValue();
         s.notchCaptured = sp->notchToggle.getToggleState();
+        s.freqdOutMode = sp->fdModeToggle.getToggleState();
+        s.loopGainDb = (float) sp->loopGain.slider.getValue();
         s.venue = sp->venueEdit.getText();
         s.mic = sp->micNameEdit.getText();
         s.notes = sp->notesEdit.getText();
@@ -499,6 +593,15 @@ void MainComponent::timerCallback()
     exportButton.setEnabled (! s.running && ! jobRunning());
 
     spectrum.setData (s, listModel.events, (float) threshold.slider.getValue(), s.modelLoaded);
+
+    fdStateLabel.setText (s.running ? st : (engine.getPlugin() != nullptr ? "Ready - loop closed" : "Load Freq'd Out to start"), juce::dontSendNotification);
+    fdStartButton.setEnabled (! s.running && engine.getPlugin() != nullptr);
+    fdStopButton.setEnabled (s.running);
+    fdMarkButton.setEnabled (s.running);
+    fdLoadButton.setEnabled (! s.running);
+    fdChooseButton.setEnabled (! s.running);
+    fdModeToggle.setEnabled (! s.running);
+    loopGain.setEnabled (! s.running);
 
 }
 
@@ -559,6 +662,9 @@ void MainComponent::saveSettings()
     p->setValue ("venue", venueEdit.getText());
     p->setValue ("micName", micNameEdit.getText());
     p->setValue ("threshold", threshold.slider.getValue());
+    p->setValue ("fdMode", fdModeToggle.getToggleState());
+    p->setValue ("loopGain", loopGain.slider.getValue());
+    if (engine.getPluginFile() != juce::File()) p->setValue ("fdPlugin", engine.getPluginFile().getFullPathName());
     p->saveIfNeeded();
 }
 
@@ -572,6 +678,8 @@ void MainComponent::loadSettings()
     if (p->containsKey ("includeAudio")) includeAudioToggle.setToggleState (p->getBoolValue ("includeAudio"), juce::dontSendNotification);
     load (backoff, "backoff"); load (ceiling, "ceiling"); load (listenSecs, "listenSecs"); load (maxMinutes, "maxMinutes");
     load (threshold, "threshold");
+    load (loopGain, "loopGain");
+    if (p->containsKey ("fdMode")) fdModeToggle.setToggleState (p->getBoolValue ("fdMode"), juce::dontSendNotification);
     if (! p->containsKey ("v2Defaults"))   // first run of v2.0: the old +6 dB cap was the main reason the ramp stalled
     {
         maxGain.slider.setValue (18.0, juce::dontSendNotification);
@@ -676,4 +784,60 @@ void MainComponent::startExport()
             [target] (bool ok) { if (ok) target.revealToUser(); });
         jobThread->startThread();
     });
+}
+
+// ---------------------------------------------------------------------------
+// Freq'd Out hosting (v4.0)
+void MainComponent::loadFreqdOut (const juce::File& vst3, bool quiet)
+{
+    savePluginState();
+    closePluginEditor();
+    juce::String err;
+    if (! engine.loadPlugin (vst3, err))
+    {
+        fdStatusLabel.setText (err, juce::dontSendNotification);
+        if (! quiet) tabs.setCurrentTabIndex (2);
+        return;
+    }
+
+    // bring back its settings from last time (same plugin file only)
+    auto* p = props.getUserSettings();
+    if (p->getValue ("fdStateFor") == vst3.getFullPathName() && p->containsKey ("fdState"))
+    {
+        juce::MemoryBlock mb;
+        if (mb.fromBase64Encoding (p->getValue ("fdState")) && mb.getSize() > 0)
+            if (auto* pl = engine.getPlugin())
+                pl->setStateInformation (mb.getData(), (int) mb.getSize());
+    }
+
+    fdStatusLabel.setText ("Loaded " + engine.getPluginName() + "  (" + vst3.getFileName() + ")", juce::dontSendNotification);
+    showPluginEditor();
+    saveSettings();
+}
+
+void MainComponent::showPluginEditor()
+{
+    auto* pl = engine.getPlugin();
+    if (pl == nullptr) return;
+    pluginEditor.reset (pl->createEditorIfNeeded());
+    if (pluginEditor != nullptr)
+        fdViewport.setViewedComponent (pluginEditor.get(), false);
+}
+
+void MainComponent::closePluginEditor()
+{
+    fdViewport.setViewedComponent (nullptr, false);
+    pluginEditor.reset();
+}
+
+void MainComponent::savePluginState()
+{
+    auto* pl = engine.getPlugin();
+    if (pl == nullptr) return;
+    juce::MemoryBlock mb;
+    pl->getStateInformation (mb);
+    auto* p = props.getUserSettings();
+    p->setValue ("fdState", mb.toBase64Encoding());
+    p->setValue ("fdStateFor", engine.getPluginFile().getFullPathName());
+    p->saveIfNeeded();
 }
