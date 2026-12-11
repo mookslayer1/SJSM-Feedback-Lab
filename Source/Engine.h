@@ -89,6 +89,7 @@ public:
     static juce::File labFolder();
     static juce::File sessionsFolder() { return labFolder().getChildFile ("Sessions"); }
     static juce::File modelsFolder() { return labFolder().getChildFile ("Models"); }
+    static juce::File exportFolder() { return labFolder().getChildFile ("Export for Claude"); }   // v4.1: every export goes here
 
     // AudioIODeviceCallback
     void audioDeviceIOCallbackWithContext (const float* const* in, int numIn, float* const* out, int numOut,

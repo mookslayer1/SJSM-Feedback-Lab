@@ -508,7 +508,7 @@ void Engine::beginSessionOnAnalysisThread()
 
     SessionInfo info;
     info["app"] = "SJAM Feedback Lab";
-    info["app_version"] = "4.0";
+    info["app_version"] = "4.1";
     info["feature_version"] = std::to_string (kFeatureVersion);
     info["sample_rate"] = fmt (sr, 0).toStdString();
     info["listen_seconds"] = fmt (listenForAnalysis, 1).toStdString();
@@ -554,7 +554,7 @@ void Engine::endSessionOnAnalysisThread (const juce::String& reason)
 
     SessionInfo info;
     info["app"] = "SJAM Feedback Lab";
-    info["app_version"] = "4.0";
+    info["app_version"] = "4.1";
     info["feature_version"] = std::to_string (kFeatureVersion);
     info["sample_rate"] = fmt (sr, 0).toStdString();
     info["listen_seconds"] = fmt (fd ? kFreqdOutListenSec : settings.listenSec, 1).toStdString();

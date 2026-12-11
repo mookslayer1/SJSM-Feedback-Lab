@@ -766,24 +766,24 @@ void MainComponent::startTraining()
 void MainComponent::startExport()
 {
     if (jobRunning() || engine.isRunning()) return;
-    const auto name = "FeedbackLab-export-" + juce::Time::getCurrentTime().formatted ("%Y-%m-%d_%H-%M") + ".zip";
-    chooser = std::make_unique<juce::FileChooser> ("Save the export", juce::File::getSpecialLocation (juce::File::userDesktopDirectory).getChildFile (name), "*.zip");
-    chooser->launchAsync (juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::canSelectFiles | juce::FileBrowserComponent::warnAboutOverwriting,
-                          [this] (const juce::FileChooser& fc) {
-        auto target = fc.getResult();
-        if (target == juce::File()) return;
-        if (! target.hasFileExtension ("zip")) target = target.withFileExtension ("zip");
-        const bool audio = includeAudioToggle.getToggleState();
-        logText.setText ("Exporting" + juce::String (audio ? " (with audio)" : "") + "...\n", false);
-        juce::Component::SafePointer<juce::Component> sp (this);
-        jobThread = std::make_unique<JobThread> (sp,
-            [target, audio] (JobThread::LogFn log, std::function<bool()> stop) {
-                return exportForClaude (Engine::sessionsFolder(), Engine::modelsFolder(), target, audio, log, stop);
-            },
-            [this] (const juce::String& s) { appendLog (s); },
-            [target] (bool ok) { if (ok) target.revealToUser(); });
-        jobThread->startThread();
-    });
+    // v4.1: always straight into Music/SJAM Feedback Lab/Export for Claude - no save dialog
+    auto folder = Engine::exportFolder();
+    if (! folder.createDirectory())
+    {
+        logText.setText ("Couldn't create the export folder: " + folder.getFullPathName() + "\n", false);
+        return;
+    }
+    auto target = folder.getNonexistentChildFile ("FeedbackLab-export-" + juce::Time::getCurrentTime().formatted ("%Y-%m-%d_%H-%M-%S"), ".zip", false);
+    const bool audio = includeAudioToggle.getToggleState();
+    logText.setText ("Exporting" + juce::String (audio ? " (with audio)" : "") + " to " + folder.getFullPathName() + " ...\n", false);
+    juce::Component::SafePointer<juce::Component> sp (this);
+    jobThread = std::make_unique<JobThread> (sp,
+        [target, audio] (JobThread::LogFn log, std::function<bool()> stop) {
+            return exportForClaude (Engine::sessionsFolder(), Engine::modelsFolder(), target, audio, log, stop);
+        },
+        [this] (const juce::String& s) { appendLog (s); },
+        [target] (bool ok) { if (ok) target.revealToUser(); });
+    jobThread->startThread();
 }
 
 // ---------------------------------------------------------------------------

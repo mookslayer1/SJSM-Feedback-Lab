@@ -1,4 +1,4 @@
-# SJAM Feedback Lab v4.0
+# SJAM Feedback Lab v4.1
 
 A Mac app for recording **real feedback events** in real rooms, labelling them, and training a small AI model to recognise feedback **earlier** than fixed rules can.
 
@@ -15,7 +15,7 @@ Nothing here changes the Freq'd Out plugin's behaviour. Since v4.0 the Lab can a
 4. **Review**: afterwards you go through each event and press **Y** (yes, that was feedback) or **N** (no, it wasn't).
 5. **Train**: press **Train model** on the Run tab. It builds a model from all your sessions, tests it on sessions it hasn't seen, and loads it straight away.
 6. **Shadow**: the model watches live runs, showing what it thinks is feedback and logging its alerts. **It never changes the sound.**
-7. **Export**: on the Train tab, **Export for Claude...** saves one .zip you can attach in a Claude chat for analysis.
+7. **Export**: on the Train tab, **Export for Claude** saves one .zip straight into `Music/SJAM Feedback Lab/Export for Claude`, ready to attach in a Claude chat.
 
 ---
 
@@ -23,7 +23,7 @@ Nothing here changes the Freq'd Out plugin's behaviour. Since v4.0 the Lab can a
 
 1. On GitHub, open this repo, then **Actions**, then the latest green **Build SJAM Feedback Lab** run.
 2. At the bottom, under **Artifacts**, download **SJAM-Feedback-Lab-macOS**.
-3. Unzip it. You may need to unzip twice. Drag **SJAM Feedback Lab v4.0.app** into **Applications**. You can delete older versions: your sessions and settings are kept.
+3. Unzip it. You may need to unzip twice. Drag **SJAM Feedback Lab v4.1.app** into **Applications**. You can delete older versions: your sessions and settings are kept.
 4. The first time, **right-click the app and choose Open**, then **Open** again. The app isn't signed with an Apple developer certificate, so macOS asks once.
 5. When it asks to use the microphone, click **Allow**. If you clicked Don't Allow, go to System Settings, then Privacy & Security, then Microphone, and switch it on.
 
@@ -121,7 +121,7 @@ To label an older session, use **Review a past session...** and pick its folder.
 
 ## 5b. Export for Claude
 
-On the **Train** tab, press **Export for Claude...** and choose where to save it (the Desktop by default). Then attach the .zip in a Claude chat. It contains:
+On the **Train** tab, press **Export for Claude**. The .zip always goes straight into `Music/SJAM Feedback Lab/Export for Claude`, with no save dialog. Each one is named with the date and time, and Finder opens on it when it's done. Attach it in a Claude chat. It contains:
 
 - `summary.txt`: every session's settings, how the gain ramp behaved, every event, and the latest training report
 - each session's `events.csv`, `session.txt`, `gain.csv` and `model_alerts.csv`
@@ -174,6 +174,7 @@ The model is small on purpose. It trains in seconds on a laptop and runs easily 
 
 ## Status
 
+- **v4.1**: Export for Claude always saves straight into the Export for Claude folder.
 - **v4.0**: Freq'd Out tab: hosts the real Freq'd Out VST3 in the loop, fixed-gain mode while it runs the ring-out, its notch events merged into the Lab session and lined up sample-for-sample; Freq'd Out's background sessions (v6.1+) appear in Sessions.
 
 - **v3.0**: click the RTA to log events, Confirm all, the run waits for Stop, gain floor and one back-off per moment, warnings for desk routing, quiet return and mic clipping, +40 dB cap, events grouped into moments, fairer training report.

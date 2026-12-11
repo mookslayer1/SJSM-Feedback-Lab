@@ -114,7 +114,7 @@ private:
     int lastEventsVersion = -1;
 
     // Train
-    juce::TextButton refreshButton { "Refresh" }, exportButton { "Export for Claude..." }, showFolderButton { "Show Sessions folder" };
+    juce::TextButton refreshButton { "Refresh" }, exportButton { "Export for Claude" }, showFolderButton { "Show Sessions folder" };
     juce::ToggleButton includeAudioToggle { "Include audio recordings (much bigger file)" };
     juce::String trainHeadline;
     juce::TextEditor sessionsText, logText;
