@@ -1,4 +1,4 @@
-# SJAM Feedback Lab v4.1
+# SJAM Feedback Lab v4.2
 
 A Mac app for recording **real feedback events** in real rooms, labelling them, and training a small AI model to recognise feedback **earlier** than fixed rules can.
 
@@ -23,7 +23,7 @@ Nothing here changes the Freq'd Out plugin's behaviour. Since v4.0 the Lab can a
 
 1. On GitHub, open this repo, then **Actions**, then the latest green **Build SJAM Feedback Lab** run.
 2. At the bottom, under **Artifacts**, download **SJAM-Feedback-Lab-macOS**.
-3. Unzip it. You may need to unzip twice. Drag **SJAM Feedback Lab v4.1.app** into **Applications**. You can delete older versions: your sessions and settings are kept.
+3. Unzip it. You may need to unzip twice. Drag **SJAM Feedback Lab v4.2.app** into **Applications**. You can delete older versions: your sessions and settings are kept.
 4. The first time, **right-click the app and choose Open**, then **Open** again. The app isn't signed with an Apple developer certificate, so macOS asks once.
 5. When it asks to use the microphone, click **Allow**. If you clicked Don't Allow, go to System Settings, then Privacy & Security, then Microphone, and switch it on.
 
@@ -174,6 +174,7 @@ The model is small on purpose. It trains in seconds on a laptop and runs easily 
 
 ## Status
 
+- **v4.2**: one ring, one notch, matching Freq'd Out Multi v7.1. The automatic detector no longer flags a howl's distortion products (2x-24x of a ring at least 10 dB louder) as new feedback, and the app's own notching won't add a notch within a sixth of an octave of one already placed. The Freq'd Out tab picks up v7.1 automatically once it's installed.
 - **v4.1**: Export for Claude always saves straight into the Export for Claude folder.
 - **v4.0**: Freq'd Out tab: hosts the real Freq'd Out VST3 in the loop, fixed-gain mode while it runs the ring-out, its notch events merged into the Lab session and lined up sample-for-sample; Freq'd Out's background sessions (v6.1+) appear in Sessions.
 

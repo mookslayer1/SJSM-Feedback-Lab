@@ -508,7 +508,7 @@ void Engine::beginSessionOnAnalysisThread()
 
     SessionInfo info;
     info["app"] = "SJAM Feedback Lab";
-    info["app_version"] = "4.1";
+    info["app_version"] = "4.2";
     info["feature_version"] = std::to_string (kFeatureVersion);
     info["sample_rate"] = fmt (sr, 0).toStdString();
     info["listen_seconds"] = fmt (listenForAnalysis, 1).toStdString();
@@ -554,7 +554,7 @@ void Engine::endSessionOnAnalysisThread (const juce::String& reason)
 
     SessionInfo info;
     info["app"] = "SJAM Feedback Lab";
-    info["app_version"] = "4.1";
+    info["app_version"] = "4.2";
     info["feature_version"] = std::to_string (kFeatureVersion);
     info["sample_rate"] = fmt (sr, 0).toStdString();
     info["listen_seconds"] = fmt (fd ? kFreqdOutListenSec : settings.listenSec, 1).toStdString();
@@ -873,7 +873,12 @@ void Engine::handleFrame (const Frame& fr)
             std::lock_guard<std::mutex> g (lock);
             if (! events.empty()) hz = events.back().freqHz;
         }
-        if (hz > 20.0f)
+        // v4.2: one ring, one notch. Don't add a notch within a sixth of an octave of one already placed
+        // (a ring that drifted, or a product of the same howl) - the existing notch already covers it.
+        bool covered = false;
+        for (int i = 0; i < notchCount && ! covered; ++i)
+            covered = centsBetween (safety.notchHz[(size_t) i].load(), hz) < 200.0f;
+        if (hz > 20.0f && ! covered)
         {
             safety.notchHz[(size_t) notchCount].store (hz);
             safety.notchRequested.store (++notchCount, std::memory_order_release);

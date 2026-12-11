@@ -54,6 +54,20 @@ public:
         return false;
     }
 
+    // v4.2 (same rule as Freq'd Out v7.1): a peak at 2x..24x of a peak in the same frame that is at least
+    // 10 dB louder is that ring's distortion product, not a ring of its own.
+    static bool isProductOfLouder (const TrackFeatures& tf, const Frame& fr)
+    {
+        for (auto& p : fr.tracks)
+        {
+            if (p.levelDb < tf.levelDb + 10.0f || p.freqHz <= 0.0f) continue;
+            const double r = (double) tf.freqHz / p.freqHz;
+            const double m = std::round (r);
+            if (m >= 2.0 && m <= 24.0 && std::fabs (r / m - 1.0) < 0.015) return true;
+        }
+        return false;
+    }
+
     bool check (const Frame& fr, Flag& out)
     {
         const TrackFeatures* best = nullptr;
@@ -61,6 +75,7 @@ public:
         for (auto& tf : fr.tracks)
         {
             if (! looksLikeFeedback (tf.f)) continue;
+            if (isProductOfLouder (tf, fr)) continue;
             if (inCooldown (fr.timeSec, tf.freqHz)) continue;
             float score = tf.f[2] + tf.f[3];
             if (score > bestScore) { bestScore = score; best = &tf; }

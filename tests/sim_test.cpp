@@ -238,6 +238,56 @@ int main()
         check (r4.getState() == RunController::State::Ramping && r4.getGainDb() >= r4.s.maxDb, "run sits at the cap and waits for Stop");
     }
 
+    // 1e) v4.2: a howl that clips the PA is flagged once, at its own pitch - not at its distortion products
+    {
+        Analyzer::Config ac; ac.sampleRate = 48000; ac.baselineEndSec = 2.0;
+        Analyzer an (ac);
+        Flagger fl; fl.s.cooldownSec = 0.3;   // short cooldown so any product that slipped through would show
+        std::mt19937 rng (7); std::normal_distribution<float> nd (0.0f, 1.0f);
+        // clip at 8x the sample rate, then low-pass and decimate - like an analogue stage clipping before
+        // the converter, so the test sees real harmonics and not digital aliasing
+        const int OS = 8;
+        std::vector<double> fir (255);
+        {
+            const double fc = 20000.0 / (48000.0 * OS);
+            for (int k = 0; k < 255; ++k)
+            {
+                const double n = k - 127, w = 0.42 - 0.5 * std::cos (2 * 3.14159265358979 * k / 254) + 0.08 * std::cos (4 * 3.14159265358979 * k / 254);
+                fir[(size_t) k] = (n == 0 ? 2 * fc : std::sin (2 * 3.14159265358979 * fc * n) / (3.14159265358979 * n)) * w;
+            }
+        }
+        std::vector<double> hi ((size_t) (48000 * 6 * OS));
+        double ph = 0;
+        for (size_t i = 0; i < hi.size(); ++i)
+        {
+            double t = i / (48000.0 * OS);
+            double amp = t < 2.0 ? 0.0 : std::pow (10.0, (-50.0 + 14.0 * (t - 2.0)) / 20.0);
+            ph += 2 * 3.14159265358979 * 1100.0 / (48000.0 * OS);
+            hi[i] = std::tanh (3.0 * amp * std::sin (ph)) / 3.0 * 1.5;
+        }
+        std::vector<float> x ((size_t) (48000 * 6));
+        for (size_t i = 0; i < x.size(); ++i)
+        {
+            double acc = 0;
+            const long c = (long) (i * OS);
+            for (int k = 0; k < 255; ++k)
+            {
+                const long j = c - k;
+                if (j >= 0) acc += fir[(size_t) k] * hi[(size_t) j];
+            }
+            x[i] = (float) acc + 1e-4f * nd (rng);
+        }
+        std::vector<float> flagged;
+        an.push (x.data(), (int) x.size(), [&] (const Frame& fr) {
+            Flagger::Flag f;
+            if (fr.timeSec > 2.0 && fl.check (fr, f)) flagged.push_back (f.freq);
+        });
+        int fundamental = 0, products = 0;
+        for (float f : flagged) { (centsBetween (f, 1100.0f) < 50.0f ? fundamental : products)++; if (centsBetween (f, 1100.0f) >= 50.0f) std::printf ("       other flag: %.1f Hz (x%.2f)\n", f, f / 1100.0f); }
+        std::printf ("     clipping howl at 1.1 kHz: %d flags at 1.1 kHz, %d at other pitches\n", fundamental, products);
+        check (fundamental >= 1 && products == 0, "a clipping howl is flagged at its own pitch only");
+    }
+
     // 2) closed-loop sessions
     std::vector<SimResult> sims;
     for (unsigned s = 0; s < 5; ++s)
