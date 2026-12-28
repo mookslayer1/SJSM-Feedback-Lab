@@ -365,6 +365,24 @@ int main()
         check (o.size() == 1 && o[0].status == "confirmed" && o[0].group == -1 && o[0].note.empty(), "older events.csv files still load");
     }
 
+    // v4.4: an event timed at the start of a build-up, with the moment it became obvious
+    {
+        Event e; e.t = 10.0; e.freqHz = 1000.0f; e.source = "auto"; e.status = "confirmed"; e.note = "obvious=12.5";
+        Event rj; rj.t = 30.0; rj.freqHz = 3000.0f; rj.source = "auto"; rj.status = "rejected";
+        check (std::fabs (e.obviousT() - 12.5) < 1e-9, "obvious= flag is read");
+        Labeler lb ({ e, rj });
+        check (lb.label (11.5, 1000.0f, 3.0f) == Labeler::Positive, "the whole build-up is a positive example");
+        check (lb.label (11.5, 1000.0f, -1.0f) == Labeler::Ignore, "...but not frames that are falling");
+        EvalSession es; es.onsets = lb.onsets; es.rejected = lb.rejected; es.durationSec = 60;
+        auto row = [] (double t, float f) { EvalTrack r; r.t = t; r.freq = f; r.trackId = (int) f; r.x.fill (0); return r; };
+        for (int k = 0; k < 5; ++k) es.rows.push_back (row (11.0 + k * 0.02, 1000.0f));  // alert 1.5 s before obvious
+        for (int k = 0; k < 5; ++k) es.rows.push_back (row (20.0 + k * 0.02, 1000.0f));  // same pitch 10 s later: repeat
+        for (int k = 0; k < 5; ++k) es.rows.push_back (row (30.0 + k * 0.02, 3000.0f));  // at a rejected pitch: false
+        auto rr = evaluate (std::vector<EvalSession> { es }, [] (const EvalTrack&) { return true; });
+        check (rr.detected == 1 && rr.medianLeadObvSec > 1.4 && rr.medianLeadObvSec < 1.6, "warning measured against the obvious moment");
+        check (rr.repeats == 1 && rr.falseAlarms == 1 && rr.falseAtRejected == 1, "repeats and rejected-pitch false alarms counted apart");
+    }
+
     std::printf ("\n%s (%d failures)\n", fails ? "SOME TESTS FAILED" : "ALL TESTS PASSED", fails);
     return fails ? 1 : 0;
 }

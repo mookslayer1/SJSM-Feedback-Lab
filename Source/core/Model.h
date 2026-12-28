@@ -102,7 +102,7 @@ struct Labeler
 
     enum Kind { Negative, HardNegative, Positive, Ignore };
 
-    struct Onset { double t; float f; bool human = false; };
+    struct Onset { double t; float f; bool human = false; double tObv = -1; double end() const { return tObv > t ? tObv : t; } };
     std::vector<Onset> onsets, rejected, pending;
 
     explicit Labeler (const std::vector<Event>& ev)
@@ -122,8 +122,8 @@ struct Labeler
         {
             bool merged = false;
             for (auto& o : onsets)
-                if (centsBetween (o.f, e.freqHz) < kMatchCents && std::fabs (e.t - o.t) < 2.0) { o.t = std::min (o.t, e.t); o.human = o.human || e.isHuman(); merged = true; break; }
-            if (! merged) onsets.push_back ({ e.t, e.freqHz, e.isHuman() });
+                if (centsBetween (o.f, e.freqHz) < kMatchCents && std::fabs (e.t - o.t) < 2.0) { o.t = std::min (o.t, e.t); o.tObv = std::max (o.end(), e.obviousT()); o.human = o.human || e.isHuman(); merged = true; break; }
+            if (! merged) onsets.push_back ({ e.t, e.freqHz, e.isHuman(), e.obviousT() });
         }
     }
 
@@ -133,14 +133,16 @@ struct Labeler
         for (auto& o : onsets)
         {
             if (centsBetween (o.f, f) >= kMatchCents) continue;
-            if (t >= o.t - kPre && t <= o.t + kPost)
+            // v4.4: the positive window runs from just before the build-up to just after the
+            // moment it became obvious, so the whole build-up is learned as feedback
+            if (t >= o.t - kPre && t <= o.end() + kPost)
             {
                 // before the event: only frames already building; after it: not the
                 // decay caused by the app pulling the gain back
-                bool usable = t < o.t ? slopeShort > 2.0f : slopeShort > -5.0f;
+                bool usable = t < o.end() ? slopeShort > (t < o.t ? 2.0f : 0.0f) : slopeShort > -5.0f;
                 return usable ? Positive : Ignore;
             }
-            if (t >= o.t - kUncertain && t <= o.t + kUncertain) ignore = true;
+            if (t >= o.t - kUncertain && t <= o.end() + kUncertain) ignore = true;
         }
         if (ignore) return Ignore;
         for (auto& p : pending)
@@ -159,6 +161,7 @@ struct EvalTrack { double t; float freq; int trackId; std::array<float, kNumFeat
 struct EvalSession
 {
     std::vector<Labeler::Onset> onsets;
+    std::vector<Labeler::Onset> rejected;   // v4.4: to tell clear mistakes from unmarked alerts
     std::vector<EvalTrack> rows;   // every tracked peak, every frame
     double durationSec = 0;
 };
@@ -177,6 +180,7 @@ public:
         lab = std::make_unique<Labeler> (ev);
         cur = EvalSession();
         cur.onsets = lab->onsets;
+        cur.rejected = lab->rejected;
         curVal = asValidation;
         curListen = listenSec;
     }
@@ -225,6 +229,11 @@ struct EvalResult
 {
     int onsets = 0, detected = 0, falseAlarms = 0;
     double medianLeadSec = 0, minutes = 0;
+    // v4.4
+    double medianLeadObvSec = 0;   // warning before the moment the ring became obvious
+    bool anyBuildUp = false;       // some onsets carry a separate build-up time
+    int repeats = 0;               // alerts on a pitch that rang nearby in time (same ring again, or its tail) - not counted as false
+    int falseAtRejected = 0;       // of the false alarms: at a pitch you rejected (the clearest mistakes)
 };
 
 // Run a detector (model or flagger) over validation rows. An alert counts as
@@ -259,7 +268,7 @@ EvalResult evaluate (const std::vector<EvalSession>& sessions, IsAlert&& isAlert
                      int minFrames = kAlertFrames, bool humanOnly = false)
 {
     EvalResult r;
-    std::vector<double> leads;
+    std::vector<double> leads, leadsObv;
     for (auto& s : sessions)
     {
         r.onsets += (int) s.onsets.size();
@@ -278,26 +287,35 @@ EvalResult evaluate (const std::vector<EvalSession>& sessions, IsAlert&& isAlert
             recent.push_back ({ row.t, row.freq });
             if (recent.size() > 64) recent.erase (recent.begin());
 
-            bool matched = false, neutral = false;
+            bool matched = false, neutral = false, related = false;
             for (size_t i = 0; i < s.onsets.size(); ++i)
             {
                 auto& o = s.onsets[i];
                 if (centsBetween (o.f, row.freq) >= Labeler::kMatchCents) continue;
-                if (row.t >= o.t - 2.0 && row.t <= o.t + 1.0) { firstHit[i] = std::min (firstHit[i], row.t); matched = true; }
-                else if (row.t > o.t + 1.0 && row.t <= o.t + 4.0) neutral = true; // tail of a pulled-back event
+                if (row.t >= o.t - 2.0 && row.t <= o.end() + 1.0) { firstHit[i] = std::min (firstHit[i], row.t); matched = true; }
+                else if (row.t > o.end() + 1.0 && row.t <= o.end() + 4.0) neutral = true; // tail of a pulled-back event
+                else if (row.t >= o.t - 10.0 && row.t <= o.end() + 10.0) related = true;             // same ring again / building again
             }
-            if (! matched && ! neutral) { ++r.falseAlarms; if (falseAlarmLog) falseAlarmLog->push_back (row); }
+            if (matched || neutral) continue;
+            if (related) { ++r.repeats; continue; }
+            ++r.falseAlarms;
+            for (auto& rj : s.rejected)
+                if (centsBetween (rj.f, row.freq) < Labeler::kMatchCents && std::fabs (row.t - rj.t) <= 3.0) { ++r.falseAtRejected; break; }
+            if (falseAlarmLog) falseAlarmLog->push_back (row);
         }
         for (size_t i = 0; i < s.onsets.size(); ++i)
         {
             if (humanOnly && ! s.onsets[i].human) { --r.onsets; continue; }
-            if (firstHit[i] < 1e8) { ++r.detected; leads.push_back (s.onsets[i].t - firstHit[i]); }
+            if (s.onsets[i].end() > s.onsets[i].t + 0.05) r.anyBuildUp = true;
+            if (firstHit[i] < 1e8) { ++r.detected; leads.push_back (s.onsets[i].t - firstHit[i]); leadsObv.push_back (s.onsets[i].end() - firstHit[i]); }
         }
     }
     if (! leads.empty())
     {
         std::sort (leads.begin(), leads.end());
         r.medianLeadSec = leads[leads.size() / 2];
+        std::sort (leadsObv.begin(), leadsObv.end());
+        r.medianLeadObvSec = leadsObv[leadsObv.size() / 2];
     }
     return r;
 }
@@ -416,10 +434,20 @@ inline std::string describe (const char* name, const EvalResult& r)
 {
     std::ostringstream o;
     o << std::fixed << std::setprecision (2);
+    auto lead = [&] (double v, const char* what) {
+        o << (v >= 0 ? "warning " : "late by ") << std::fabs (v) << " s " << (v >= 0 ? "before " : "after ") << what; };
     o << name << ": caught " << r.detected << " of " << r.onsets << " feedback events";
-    if (r.detected > 0) o << ", median " << (r.medianLeadSec >= 0 ? "warning " : "late by ") << std::fabs (r.medianLeadSec) << " s "
-                          << (r.medianLeadSec >= 0 ? "before" : "after") << " the logged event";
-    o << ", " << r.falseAlarms << " false alarms (" << (r.minutes > 0 ? r.falseAlarms / r.minutes : 0.0) << " per minute)\n";
+    if (r.detected > 0)
+    {
+        o << ", median ";
+        if (r.anyBuildUp) { lead (r.medianLeadObvSec, "it was obvious"); o << " ("; lead (r.medianLeadSec, "the start of the build-up"); o << ")"; }
+        else lead (r.medianLeadSec, "the logged event");
+    }
+    o << ", " << r.falseAlarms << " false alarms (" << (r.minutes > 0 ? r.falseAlarms / r.minutes : 0.0) << " per minute";
+    if (r.falseAtRejected > 0) o << ", " << r.falseAtRejected << " at pitches you rejected";
+    o << ")";
+    if (r.repeats > 0) o << ", plus " << r.repeats << " repeat alerts on rings already logged";
+    o << "\n";
     return o.str();
 }
 } // namespace sjam

@@ -21,6 +21,17 @@ struct Event
     std::string note;        // flags separated by ';' e.g. app_silent;mic_clipped (v3.0+)
 
     bool hasFlag (const char* flag) const { return note.find (flag) != std::string::npos; }
+
+    // v4.4: an event timed at the START of a build-up can carry the moment the ring
+    // became obvious, as the note flag "obvious=<seconds>". Training treats the whole
+    // stretch from the build-up to the obvious moment as feedback, and the report
+    // scores warnings against both. Returns t when there is no such flag.
+    double obviousT() const
+    {
+        auto p = note.find ("obvious=");
+        if (p == std::string::npos) return t;
+        try { double v = std::stod (note.substr (p + 8)); return v >= t ? v : t; } catch (...) { return t; }
+    }
     bool isHuman() const { return source == "tap" || source == "click"; }
 };
 

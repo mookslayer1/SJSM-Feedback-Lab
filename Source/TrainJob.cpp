@@ -125,7 +125,18 @@ juce::File runTraining (const juce::File& sessionsDir, const juce::File& modelsD
             std::snprintf (nm, sizeof nm, "Model at threshold %.1f", thr);
             report << "    " << juce::String (describe (nm, evaluate (first.eval, [&] (const EvalTrack& r) { return m.predict (r.x) >= thr; })));
         }
-        report << "  (A 'false alarm' is an alert with no confirmed event at that pitch nearby. Some may be real near-feedback you didn't mark.)\n";
+        // v4.4: the previous model on exactly the same test, so two models can be compared fairly
+        {
+            Model prev; std::string perr;
+            auto prevFile = modelsDir.getChildFile ("latest.sjm");
+            if (prevFile.existsAsFile() && prev.load (prevFile.getFullPathName().toStdString(), perr) && prev.valid)
+            {
+                report << "  The model you had before this one (latest.sjm), on the same test:\n";
+                report << "    " << juce::String (describe ("Previous model at threshold 0.8", evaluate (first.eval, [&] (const EvalTrack& r) { return prev.predict (r.x) >= 0.8f; })));
+            }
+        }
+        report << "  (A 'false alarm' is an alert at a pitch with no confirmed event within 10 s. Alerts on a pitch that rang within 10 s count as repeats, not false alarms.\n"
+                  "   Some false alarms may still be real near-feedback you didn't mark. 'Obvious' = the moment the ring was clearly audible, when an event also has a build-up start.)\n";
         log (report);
 
         // final model: everything, including the test sessions
