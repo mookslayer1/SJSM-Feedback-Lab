@@ -1,0 +1,62 @@
+name: Build SJAM Feedback Lab on Steve's Mac (fast)
+# Runs on Steve's own MacBook (a GitHub "self-hosted runner" in ~/actions-runner-feedback-lab),
+# not GitHub's Macs. The Mac must be on, awake and online for a build to start.
+#
+# Fast because nothing is thrown away between builds:
+#   - JUCE is downloaded once into ~/.sjam-build-cache/feedback-lab-deps and reused
+#   - the build folder is kept, so only the files that changed are recompiled
+#
+# SWITCHED OFF for now: it only runs if started by hand (Actions tab > this workflow > Run workflow).
+# Once the runner is set up and has done one good build, switch it on by adding
+#     push:
+#       branches: [ main ]
+# under "on:" below, and remove "push:" from build.yml so the two don't both build.
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: [ self-hosted, macOS ]
+    steps:
+      - name: Get the code (keep the build folder)
+        uses: actions/checkout@v4
+        with:
+          clean: false
+
+      - name: Configure (reuses JUCE and the last build)
+        run: |
+          mkdir -p "$HOME/.sjam-build-cache/feedback-lab-deps"
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
+                -DFETCHCONTENT_BASE_DIR="$HOME/.sjam-build-cache/feedback-lab-deps" \
+                -DFETCHCONTENT_UPDATES_DISCONNECTED=ON
+
+      - name: Test the engine on simulated feedback loops
+        run: |
+          cmake --build build --config Release --target EngineTest --parallel
+          ./build/EngineTest
+
+      - name: Build the app
+        run: cmake --build build --config Release --target FeedbackLab --parallel
+
+      - name: Sign and package the app
+        run: |
+          set -euo pipefail
+          rm -rf dist && mkdir -p dist
+          # newest .app only: the kept build folder can still hold the last version's app
+          app="$(ls -td build/FeedbackLab_artefacts/Release/*.app 2>/dev/null | head -1)"
+          if [[ -z "$app" ]]; then
+            echo "No .app found"
+            find build -type d -name '*.app' -print
+            exit 1
+          fi
+          echo "Packaging: $app"
+          codesign --force --deep --sign - "$app"
+          base="$(basename "$app" .app)"
+          ditto -c -k --keepParent "$app" "dist/${base// /-}-macOS.zip"
+
+      - name: Upload the app
+        uses: actions/upload-artifact@v4
+        with:
+          name: SJAM-Feedback-Lab-macOS
+          path: dist/*.zip
