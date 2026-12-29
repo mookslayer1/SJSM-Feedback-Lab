@@ -1,4 +1,4 @@
-# SJAM Feedback Lab v4.4
+# SJAM Feedback Lab v4.5
 
 A Mac app for recording **real feedback events** in real rooms, labelling them, and training a small AI model to recognise feedback **earlier** than fixed rules can.
 
@@ -23,7 +23,7 @@ Nothing here changes the Freq'd Out plugin's behaviour. Since v4.0 the Lab can a
 
 1. On GitHub, open this repo, then **Actions**, then the latest green **Build SJAM Feedback Lab** run.
 2. At the bottom, under **Artifacts**, download **SJAM-Feedback-Lab-macOS**.
-3. Unzip it. You may need to unzip twice. Drag **SJAM Feedback Lab v4.4.app** into **Applications**. You can delete older versions: your sessions and settings are kept.
+3. Unzip it. You may need to unzip twice. Drag **SJAM Feedback Lab v4.5.app** into **Applications**. You can delete older versions: your sessions and settings are kept.
 4. The first time, **right-click the app and choose Open**, then **Open** again. The app isn't signed with an Apple developer certificate, so macOS asks once.
 5. When it asks to use the microphone, click **Allow**. If you clicked Don't Allow, go to System Settings, then Privacy & Security, then Microphone, and switch it on.
 
@@ -174,6 +174,7 @@ The model is small on purpose. It trains in seconds on a laptop and runs easily 
 
 ## Status
 
+- **v4.5**: simpler Setup. The run always starts at **0 dB**: gain the mic on the desk as you normally would, a few dB short of feedback, and the loop starts exactly there. It creeps in slow steps from the first one until the first ring shows where the edge is. One **Pace** choice (Quick / Normal / Careful) replaces the five step and back-off sliders; the values come from the Little Buildings and Fender ring-outs, where rings took about 1-2 s to build (Normal: 0.5 dB every 1.2 s near feedback, 1 dB every 0.5 s when clear, 3 dB back-off per ring). The howl guard keeps its own fixed 6 dB back-off. The buffer moves to 128 samples once if it was bigger, and the Setup page warns above 256, because the delay through the Mac is part of the loop and changes which frequencies ring.
 - **v4.4**: fairer training report. An event can now carry two times: when the ring started building (its time) and when it became obvious (note flag `obvious=<seconds>`). Training learns the whole stretch between them as feedback, and the report gives each model's warning before the ring was obvious as well as against the build-up. Alerts on a pitch that rang within 10 s count as repeats, not false alarms, and false alarms at pitches you rejected are counted separately. The report also scores the model you had before (latest.sjm) on the same test, so two models can be compared like for like.
 - **v4.3**: new app icon in the Dock, Finder and Applications: the SJAM kidney-shaped VU meter, glowing green-blue, needle pinned past +3, with FEEDBACK LAB on black label tape (`Assets/AppIcon.png`). Same family as the Stage Perfect icon.
 - **v4.2**: one ring, one notch, matching Freq'd Out Multi v7.1. The automatic detector no longer flags a howl's distortion products (2x-24x of a ring at least 10 dB louder) as new feedback, and the app's own notching won't add a notch within a sixth of an octave of one already placed. The Freq'd Out tab picks up v7.1 automatically once it's installed.
