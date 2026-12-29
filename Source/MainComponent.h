@@ -63,6 +63,8 @@ private:
     void changeListenerCallback (juce::ChangeBroadcaster*) override;
 
     void refreshChannelLists();
+    void updatePaceInfo();
+    void checkBuffer();
     void saveSettings();
     void loadSettings();
     void askThenStart();
@@ -87,13 +89,12 @@ private:
     std::unique_ptr<juce::AudioDeviceSelectorComponent> deviceSelector;
     juce::Label micLabel { {}, "Mic channel (what the app listens to)" }, outLabel { {}, "Send the loop to" };
     juce::ComboBox micCombo, outCombo;
-    LabelledSlider startGain { "Start gain", -60, 0, 0.5, -30, " dB" };
+    // v4.5: the run always starts at 0 dB (unity: the loop is exactly where the desk channel is),
+    // and one Pace choice replaces the old step / back-off sliders
+    juce::Label paceLabel { {}, "Pace" };
+    juce::ComboBox paceCombo;
+    juce::Label paceInfo, bufferWarn;
     LabelledSlider maxGain { "Maximum gain (hard cap)", -20, 40, 0.5, 18, " dB" };
-    LabelledSlider fastStepDb { "Fast step (nothing building)", 0.5, 3.0, 0.1, 1.0, " dB" };
-    LabelledSlider fastStepSec { "Fast step every", 0.2, 3.0, 0.1, 0.5, " s" };
-    LabelledSlider stepDb { "Slow step (near feedback)", 0.1, 2.0, 0.1, 0.5, " dB" };
-    LabelledSlider stepSec { "Slow step every", 0.3, 5.0, 0.1, 1.5, " s" };
-    LabelledSlider backoff { "Back-off on each event", 3, 15, 0.5, 6, " dB" };
     LabelledSlider ceiling { "Howl guard (output ceiling)", -30, -3, 0.5, -10, " dBFS" };
     LabelledSlider listenSecs { "Quiet Listen step", 5, 60, 1, 10, " s" };
     LabelledSlider maxMinutes { "Safety stop after", 5, 120, 1, 30, " min" };

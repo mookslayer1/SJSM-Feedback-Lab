@@ -23,7 +23,22 @@ public:
         bool freqdOutMode = false;     // v4.0: run the loop through the hosted Freq'd Out plugin
         float loopGainDb = 0.0f;       // v4.0: fixed Lab gain after Freq'd Out (it pushes its own test gain)
         juce::String venue, mic, notes, deviceName, micName;
+        juce::String paceName { "Normal" };   // v4.5
     };
+
+    // v4.5: one Pace choice instead of separate step / back-off sliders. Values come from the
+    // manual ring-outs: rings took about 1-2 s to build, so near feedback each 0.5 dB step waits
+    // at least that long (Careful), or the time the model needs to spot one coming (Quick).
+    struct Pace { const char* name; float fastStepDb; double fastEverySec; float slowStepDb; double slowEverySec; float backoffDb; double holdSec; };
+    static Pace pace (int id)
+    {
+        switch (id)
+        {
+            case 1:  return { "Quick",   1.0f, 0.3, 0.5f, 0.7, 3.0f, 1.5 };
+            case 3:  return { "Careful", 0.5f, 0.5, 0.5f, 1.8, 4.0f, 3.0 };
+            default: return { "Normal",  1.0f, 0.5, 0.5f, 1.2, 3.0f, 2.0 };
+        }
+    }
 
     struct TrackView { float freq, levelDb, prob; };
 

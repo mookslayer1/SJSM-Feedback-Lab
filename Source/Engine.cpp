@@ -474,6 +474,7 @@ void Engine::beginSessionOnAnalysisThread()
     controller.s.holdSec = settings.holdSec;
     controller.s.maxRunSec = settings.listenSec + settings.maxRunMinutes * 60.0;
     controller.s.fixedGain = fd;
+    controller.s.startNearEdge = ! fd;   // v4.5: the desk channel is already near feedback - creep from the start
     if (fd)
     {
         // the loop opens straight away: Freq'd Out does its own Listen with the PA live
@@ -488,7 +489,7 @@ void Engine::beginSessionOnAnalysisThread()
     safety.notchRequested.store (0);
     safety.clearNotches.store (true);
     safety.ceilingDb.store (settings.ceilingDb);
-    safety.backoffDb.store (settings.backoffDb);
+    safety.backoffDb.store (6.0f);   // v4.5: the howl guard's own fixed back-off (a real howl needs more than a ring does)
     safety.targetDb.store (settings.startDb);
     safety.outputOn.store (false);   // muted during Listen
     lastHowlCount = safety.howlCount.load();
@@ -508,7 +509,7 @@ void Engine::beginSessionOnAnalysisThread()
 
     SessionInfo info;
     info["app"] = "SJAM Feedback Lab";
-    info["app_version"] = "4.4";
+    info["app_version"] = "4.5";
     info["feature_version"] = std::to_string (kFeatureVersion);
     info["sample_rate"] = fmt (sr, 0).toStdString();
     info["listen_seconds"] = fmt (listenForAnalysis, 1).toStdString();
@@ -554,7 +555,7 @@ void Engine::endSessionOnAnalysisThread (const juce::String& reason)
 
     SessionInfo info;
     info["app"] = "SJAM Feedback Lab";
-    info["app_version"] = "4.4";
+    info["app_version"] = "4.5";
     info["feature_version"] = std::to_string (kFeatureVersion);
     info["sample_rate"] = fmt (sr, 0).toStdString();
     info["listen_seconds"] = fmt (fd ? kFreqdOutListenSec : settings.listenSec, 1).toStdString();
@@ -566,6 +567,7 @@ void Engine::endSessionOnAnalysisThread (const juce::String& reason)
         info["freqdout_events_added"] = std::to_string (merged);
         if (mergeNote.isNotEmpty()) info["freqdout_merge"] = mergeNote.toStdString();
     }
+    info["pace"] = settings.paceName.toStdString();
     info["start_gain_db"] = fmt (settings.startDb, 1).toStdString();
     info["max_gain_db"] = fmt (settings.maxDb, 1).toStdString();
     info["step_db"] = fmt (settings.stepDb, 2).toStdString();

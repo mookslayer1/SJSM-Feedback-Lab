@@ -202,12 +202,22 @@ MainComponent::MainComponent()
     deviceSelector = std::make_unique<juce::AudioDeviceSelectorComponent> (engine.deviceManager, 1, 64, 1, 64, false, false, false, false);
     setupPage.addAndMakeVisible (*deviceSelector);
     for (auto* c : { (juce::Component*) &micLabel, (juce::Component*) &outLabel, (juce::Component*) &micCombo, (juce::Component*) &outCombo,
-                     (juce::Component*) &startGain, (juce::Component*) &maxGain, (juce::Component*) &fastStepDb, (juce::Component*) &fastStepSec, (juce::Component*) &stepDb, (juce::Component*) &stepSec,
-                     (juce::Component*) &backoff, (juce::Component*) &ceiling, (juce::Component*) &listenSecs, (juce::Component*) &maxMinutes,
+                     (juce::Component*) &paceLabel, (juce::Component*) &paceCombo, (juce::Component*) &paceInfo, (juce::Component*) &bufferWarn,
+                     (juce::Component*) &maxGain, (juce::Component*) &ceiling, (juce::Component*) &listenSecs, (juce::Component*) &maxMinutes,
                      (juce::Component*) &notchToggle, (juce::Component*) &venueLabel, (juce::Component*) &micNameLabel,
                      (juce::Component*) &notesLabel, (juce::Component*) &venueEdit, (juce::Component*) &micNameEdit, (juce::Component*) &notesEdit })
         setupPage.addAndMakeVisible (*c);
-    noFocus (micCombo); noFocus (outCombo); noFocus (notchToggle);
+    noFocus (micCombo); noFocus (outCombo); noFocus (notchToggle); noFocus (paceCombo);
+    paceCombo.addItem ("Quick", 1);
+    paceCombo.addItem ("Normal", 2);
+    paceCombo.addItem ("Careful", 3);
+    paceCombo.setSelectedId (2, juce::dontSendNotification);
+    paceCombo.onChange = [this] { updatePaceInfo(); saveSettings(); };
+    paceLabel.setColour (juce::Label::textColourId, kDim);
+    paceInfo.setColour (juce::Label::textColourId, kDim);
+    paceInfo.setFont (juce::Font (juce::FontOptions (12.0f)));
+    bufferWarn.setColour (juce::Label::textColourId, kWarn);
+    bufferWarn.setFont (juce::Font (juce::FontOptions (12.0f)));
     notchToggle.setToggleState (true, juce::dontSendNotification);
     notesEdit.setMultiLine (true);
     venueEdit.setTextToShowWhenEmpty ("e.g. Durham Cathedral, nave", kDim);
@@ -385,7 +395,17 @@ void MainComponent::resized()
         outLabel.setBounds (left.removeFromTop (22));
         outCombo.setBounds (left.removeFromTop (26));
 
-        for (auto* s : { &startGain, &maxGain, &fastStepDb, &fastStepSec, &stepDb, &stepSec, &backoff, &ceiling, &listenSecs, &maxMinutes })
+        bufferWarn.setBounds (left.removeFromTop (34));
+
+        {
+            auto row = right.removeFromTop (28);
+            paceLabel.setBounds (row.removeFromLeft (row.getWidth() * 2 / 5));
+            paceCombo.setBounds (row.reduced (0, 2));
+            right.removeFromTop (2);
+            paceInfo.setBounds (right.removeFromTop (34));
+            right.removeFromTop (3);
+        }
+        for (auto* s : { &maxGain, &ceiling, &listenSecs, &maxMinutes })
         {
             s->setBounds (right.removeFromTop (28));
             right.removeFromTop (3);
@@ -521,6 +541,8 @@ void MainComponent::askThenStart()
                     .withIconType (juce::MessageBoxIconType::WarningIcon)
                     .withTitle ("Before the app takes control of the loop")
                     .withMessage ("The app will feed the mic back to the PA and turn it up until it feeds back.\n\n"
+                                  "- Gain the mic on the desk as you normally would, a few dB short of feedback: the run starts right there (0 dB)\n"
+                                  "- USB return fader and routing set like the vocal channel's\n"
                                   "- PA fader / amp at a level you'd be happy to hear a howl at\n"
                                   "- The mic's own channel muted to LR on the desk (only the app's return goes to the PA)\n"
                                   "- Hearing protection for anyone in the room\n"
@@ -532,13 +554,13 @@ void MainComponent::askThenStart()
     juce::AlertWindow::showAsync (opts, [sp] (int result) {
         if (sp == nullptr || result != 1) return;
         Engine::RunSettings s;
-        s.startDb = (float) sp->startGain.slider.getValue();
+        s.startDb = 0.0f;   // v4.5: always unity - the desk channel is already gained to just short of feedback
         s.maxDb = (float) sp->maxGain.slider.getValue();
-        s.stepDb = (float) sp->stepDb.slider.getValue();
-        s.stepIntervalSec = sp->stepSec.slider.getValue();
-        s.fastStepDb = (float) sp->fastStepDb.slider.getValue();
-        s.fastIntervalSec = sp->fastStepSec.slider.getValue();
-        s.backoffDb = (float) sp->backoff.slider.getValue();
+        const auto p = Engine::pace (sp->paceCombo.getSelectedId());
+        s.paceName = p.name;
+        s.stepDb = p.slowStepDb;  s.stepIntervalSec = p.slowEverySec;
+        s.fastStepDb = p.fastStepDb; s.fastIntervalSec = p.fastEverySec;
+        s.backoffDb = p.backoffDb;  s.holdSec = p.holdSec;
         s.ceilingDb = (float) sp->ceiling.slider.getValue();
         s.listenSec = sp->listenSecs.slider.getValue();
         s.maxRunMinutes = sp->maxMinutes.slider.getValue();
@@ -608,7 +630,30 @@ void MainComponent::timerCallback()
 void MainComponent::changeListenerCallback (juce::ChangeBroadcaster*)
 {
     refreshChannelLists();
+    checkBuffer();
     saveSettings();
+}
+
+void MainComponent::updatePaceInfo()
+{
+    const auto p = Engine::pace (paceCombo.getSelectedId());
+    paceInfo.setText ("Starts at 0 dB (your channel as gained) and creeps " + juce::String (p.slowStepDb, 1) + " dB every "
+                      + juce::String (p.slowEverySec, 1) + " s near feedback, " + juce::String (p.fastStepDb, 1) + " dB every "
+                      + juce::String (p.fastEverySec, 1) + " s when clear; backs off " + juce::String (p.backoffDb, 0) + " dB per ring.",
+                      juce::dontSendNotification);
+}
+
+// v4.5: the round trip through the Mac sits inside the feedback loop, so a big buffer shifts
+// which frequencies ring compared with the desk on its own.
+void MainComponent::checkBuffer()
+{
+    auto* dev = engine.deviceManager.getCurrentAudioDevice();
+    const int bs = dev != nullptr ? dev->getCurrentBufferSizeSamples() : 0;
+    if (bs > 256)
+        bufferWarn.setText ("Buffer is " + juce::String (bs) + " samples. Set it to 64 or 128: the delay through the Mac is part of the loop, "
+                            "and a long one changes which frequencies ring.", juce::dontSendNotification);
+    else
+        bufferWarn.setText ({}, juce::dontSendNotification);
 }
 
 void MainComponent::refreshChannelLists()
@@ -647,14 +692,9 @@ void MainComponent::saveSettings()
     if (auto xml = engine.deviceManager.createStateXml()) p->setValue ("audioDevice", xml.get());
     if (micCombo.getSelectedId() > 0) p->setValue ("micId", micCombo.getSelectedId());
     if (outCombo.getSelectedId() > 0) p->setValue ("outId", outCombo.getSelectedId());
-    p->setValue ("startGain", startGain.slider.getValue());
+    p->setValue ("pace", paceCombo.getSelectedId());
     p->setValue ("maxGain", maxGain.slider.getValue());
-    p->setValue ("stepDb", stepDb.slider.getValue());
-    p->setValue ("stepSec", stepSec.slider.getValue());
-    p->setValue ("fastStepDb", fastStepDb.slider.getValue());
-    p->setValue ("fastStepSec", fastStepSec.slider.getValue());
     p->setValue ("includeAudio", includeAudioToggle.getToggleState());
-    p->setValue ("backoff", backoff.slider.getValue());
     p->setValue ("ceiling", ceiling.slider.getValue());
     p->setValue ("listenSecs", listenSecs.slider.getValue());
     p->setValue ("maxMinutes", maxMinutes.slider.getValue());
@@ -673,13 +713,26 @@ void MainComponent::loadSettings()
     auto* p = props.getUserSettings();
     auto load = [p] (LabelledSlider& s, const char* key) {
         if (p->containsKey (key)) s.slider.setValue (p->getDoubleValue (key), juce::dontSendNotification); };
-    load (startGain, "startGain"); load (maxGain, "maxGain"); load (stepDb, "stepDb"); load (stepSec, "stepSec");
-    load (fastStepDb, "fastStepDb"); load (fastStepSec, "fastStepSec");
+    load (maxGain, "maxGain");
+    if (p->containsKey ("pace")) paceCombo.setSelectedId (juce::jlimit (1, 3, p->getIntValue ("pace")), juce::dontSendNotification);
     if (p->containsKey ("includeAudio")) includeAudioToggle.setToggleState (p->getBoolValue ("includeAudio"), juce::dontSendNotification);
-    load (backoff, "backoff"); load (ceiling, "ceiling"); load (listenSecs, "listenSecs"); load (maxMinutes, "maxMinutes");
+    load (ceiling, "ceiling"); load (listenSecs, "listenSecs"); load (maxMinutes, "maxMinutes");
     load (threshold, "threshold");
     load (loopGain, "loopGain");
     if (p->containsKey ("fdMode")) fdModeToggle.setToggleState (p->getBoolValue ("fdMode"), juce::dontSendNotification);
+    if (! p->containsKey ("v45Buffer"))   // v4.5: move a big buffer (it was 2048 here) down to 128 once
+    {
+        if (auto* dev = engine.deviceManager.getCurrentAudioDevice())
+            if (dev->getCurrentBufferSizeSamples() > 256)
+            {
+                auto setup = engine.deviceManager.getAudioDeviceSetup();
+                setup.bufferSize = 128;
+                engine.deviceManager.setAudioDeviceSetup (setup, true);
+            }
+        p->setValue ("v45Buffer", true);
+    }
+    updatePaceInfo();
+    checkBuffer();
     if (! p->containsKey ("v2Defaults"))   // first run of v2.0: the old +6 dB cap was the main reason the ramp stalled
     {
         maxGain.slider.setValue (18.0, juce::dontSendNotification);

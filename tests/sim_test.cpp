@@ -365,6 +365,18 @@ int main()
         check (o.size() == 1 && o[0].status == "confirmed" && o[0].group == -1 && o[0].note.empty(), "older events.csv files still load");
     }
 
+    // v4.5: starting near the edge - slow steps from the first one, fast again only after a back-off
+    {
+        RunController g; g.s.startDb = 0; g.s.startNearEdge = true; g.s.listenSec = 0; g.s.stepDb = 0.5f; g.s.stepIntervalSec = 1.2;
+        g.s.fastStepDb = 1.0f; g.s.fastIntervalSec = 0.5; g.s.backoffDb = 3.0f; g.s.holdSec = 2.0;
+        g.start (0.0);
+        double t = 0; for (; t < 6.0; t += 0.02) g.onFrame (t, false);
+        check (! g.isFast() && g.getGainDb() > 1.9f && g.getGainDb() < 2.6f, "near the edge it creeps 0.5 dB per 1.2 s from the start");
+        g.onFrame (t, true); const float atRing = g.getGainDb();
+        for (double t2 = t + 0.02; t2 < t + 2.5; t2 += 0.02) g.onFrame (t2, false);
+        check (atRing < 0.0f || std::fabs (atRing - (2.0f + 0.5f - 3.0f)) < 1.01f, "a ring backs off 3 dB");
+    }
+
     // v4.4: an event timed at the start of a build-up, with the moment it became obvious
     {
         Event e; e.t = 10.0; e.freqHz = 1000.0f; e.source = "auto"; e.status = "confirmed"; e.note = "obvious=12.5";

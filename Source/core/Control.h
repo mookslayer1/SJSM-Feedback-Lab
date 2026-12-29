@@ -141,6 +141,7 @@ public:
         double holdSec = 3.0;
         double maxRunSec = 1800.0;       // safety backstop only; normally you press Stop
         bool fixedGain = false;          // v4.0 Freq'd Out mode: hold startDb, no ramp, no back-off
+        bool startNearEdge = false;      // v4.5: treat the start as near feedback (slow steps from the first one)
     };
 
     Settings s;
@@ -151,7 +152,8 @@ public:
         t0 = t;
         gainDb = s.startDb;
         events = 0;
-        lastEventGain = 1e9f;
+        // v4.5: near the edge from the start - slow steps until the first ring shows where the edge really is
+        lastEventGain = s.startNearEdge ? s.startDb + s.slowZoneDb : 1e9f;
         lastBackoff = -1e9;
         fast = true;
         atMaxSince = -1;
